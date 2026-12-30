@@ -15,6 +15,8 @@ const jobs = required.map((name, index) => ({
   id: index + 5,
   run_id: run.GITHUB_RUN_ID,
   run_attempt: run.GITHUB_RUN_ATTEMPT,
+  created_at: "2026-12-30T22:42:49Z",
+  completed_at: "2026-12-30T22:45:05Z",
   head_sha: run.EXPECTED_HEAD,
   status: "completed",
   conclusion: "success",
@@ -45,6 +47,7 @@ describe("required CI jobs", () => {
       id: 1,
       name: "CI Gate",
       status: "in_progress",
+      completed_at: null,
       conclusion: null,
     };
 
@@ -82,6 +85,11 @@ describe("required CI jobs", () => {
       "Missing jobs: Test (macos-arm64, 3/4)",
     ],
     ["partial retry", jobs.slice(-1), "Re-run all jobs"],
+    [
+      "a successful job copied into the current attempt",
+      [{ ...first, completed_at: "2026-12-30T22:27:19Z" }, ...jobs.slice(1)],
+      "Re-run all jobs",
+    ],
     ["duplicate name", [...jobs, { ...first, id: 99 }], "Duplicate job"],
     [
       "different revision",
