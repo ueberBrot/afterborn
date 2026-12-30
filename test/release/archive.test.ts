@@ -9,7 +9,6 @@ import {
   platformTarget,
   targets,
 } from "../../packages/afterborn/src/targets.ts";
-import { prepare } from "../../scripts/openssl.ts";
 import {
   checkMachine,
   host,
@@ -40,12 +39,6 @@ test("release provenance follows the checkout and rejects a stale workflow SHA",
   const next = git(root, "rev-parse", "HEAD");
 
   expect(revision(root, next)).toBe(next);
-});
-
-test("reuses a verified TLS build across repeated packaging checks", async () => {
-  await prepare(false);
-
-  await expect(prepare(false)).resolves.toBeUndefined();
 });
 
 test("accepts only files on the release list, once and with the specified mode", async ({

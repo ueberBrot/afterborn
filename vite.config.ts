@@ -88,8 +88,8 @@ export default defineConfig({
       },
       "site:check": ["vp run site:sync", "vp run site:types"],
       "site:examples": "node test/docs.ts",
-      "site:verify": [
-        "vp run site:examples",
+      "site:verify": ["vp run site:examples", "vp run site:static"],
+      "site:static": [
         "AFTERBORN_BASE=/afterborn AFTERBORN_SITE_RELEASE=10.0.0 vp run site:build",
         "AFTERBORN_BASE=/afterborn AFTERBORN_SITE_RELEASE=10.0.0 node scripts/site.ts",
         "AFTERBORN_BASE=/ vp run site:build",
@@ -140,7 +140,10 @@ export default defineConfig({
         "vp run test:cli",
       ],
       "test:blood": "BLOOD_TEST_TIMEOUT_MS=240000 blood test",
-      "test:native": "blood test --engine native",
+      "test:native": [
+        "node --test test/release/openssl.ts",
+        "blood test --engine native",
+      ],
       "test:cli": "vp test run",
       "refresh:schemas": [
         "bun test/schemas.ts --write",
