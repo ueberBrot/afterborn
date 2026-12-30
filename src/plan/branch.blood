@@ -1,0 +1,157 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct OwnerSummary {
+    source: str,
+    paths: u64 = 0,
+    merged: u64 = 0,
+    preserved: u64 = 0,
+    conflicts: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct BranchProposal {
+    plan: Plan,
+    outcome: str,
+    branch: str = "",
+    commit: str = "",
+    title: str,
+    body: str,
+    diff: str,
+    owners: Vec<OwnerSummary>,
+}
+
+priv fn owner_summary(plan: Plan) -> Vec<OwnerSummary> {
+    let by_source: Map<str, OwnerSummary> = Map.new()
+    for action in plan.actions {
+        for id in action.owners {
+            let count = by_source.lookup(id) ?? OwnerSummary { source: id.clone() }
+            count.paths += 1
+            if action.outcome == "merged" { count.merged += 1 }
+            if action.outcome == "preserve" { count.preserved += 1 }
+            if action.outcome == "conflict" { count.conflicts += 1 }
+            let _ = by_source.insert(id.clone(), move count)
+        }
+    }
+    let rows: Vec<OwnerSummary> = []
+    for pin in plan.sources {
+        if by_source.lookup(pin.source.id) is .Some(count) { rows.push(move count) }
+    }
+    rows
+}
+
+priv fn proposal_state(plan: Plan) -> str {
+    if !plan.conflicts.is_empty() { return "conflict" }
+    if !plan.changed { return "unchanged" }
+    if needs_preparation(plan.tasks) { return "preparation" }
+    if !plan.decisions.is_empty() { return "review" }
+    for change in plan.revisions { if change.review { return "review" } }
+    "preview"
+}
+
+priv fn proposal_body(plan: Plan, owners: Vec<OwnerSummary>) -> str {
+    let body = "Update the selected sources on top of `${plan.base_head}`.\n"
+    for change in plan.revisions {
+        body.push("\n- `${change.id}` (${change.kind})  `${change.from}` → `${change.to}`")
+    }
+    if !owners.is_empty() {
+        body.push("\n\n| Source | Paths | Merged | Preserved | Conflicts |\n| --- | ---: | ---: | ---: | ---: |")
+        for row in owners {
+            body.push("\n| `${row.source}` | ${row.paths} | ${row.merged} | ${row.preserved} | ${row.conflicts} |")
+        }
+    }
+    body.push("\n\nCheck the file diff and run project tests against the proposed commit before merging.")
+    body
+}
+
+priv fn branch_commit(root: str, store: str, plan: Plan, title: str) -> str needs { std.sys.Host } fails { Fault } {
+    let sources = plan.selected_sources.clone()
+    sources.sort()
+    let scope: Vec<str> = [plan.branch.clone(), plan.base_head.clone(), plan.expected_tree.clone(), std.text.join(sources, ",")]
+    let identity = blob_id(store, std.json.encode(scope))?
+    let args: Vec<str> = ["-c", "commit.gpgSign=false", "commit-tree", plan.expected_tree.clone(), "-p", plan.base_head.clone(),
+        "-m", title.clone(), "-m", "Afterborn-Proposal: $identity"]
+    let date = git(root, ["log", "-1", "--no-walk", "--no-show-signature", "--format=%cI", plan.base_head.clone(), "--"])?
+    let env = [entry.clone() for entry in synthetic_env() if !entry.starts_with("GIT_AUTHOR_DATE=") && !entry.starts_with("GIT_COMMITTER_DATE=")]
+    env.push("GIT_AUTHOR_DATE=$date")
+    env.push("GIT_COMMITTER_DATE=$date")
+    let result = invoke_git(store, move args, move env)?
+    let oid = result.scalar()?
+    if result.status != 0 || !git_oid(oid) { fail git_failed() }
+    oid
+}
+
+priv fn changed_proposal() -> Fault {
+    problem(5, "PROPOSAL_CHANGED", "This branch is in use or points to different work. Afterborn will not replace it.")
+}
+
+priv fn existing_branch(repo: str, name: str, oid: str) -> bool needs { std.sys.Host } fails { Fault } {
+    if run_git(repo, ["symbolic-ref", "-q", name.clone()])?.status != 1 { fail changed_proposal() }
+    let reference = run_git(repo, ["show-ref", "--verify", "--quiet", name.clone()])?
+    if reference.status == 1 {
+        let worktrees = git(repo, ["worktree", "list", "--porcelain", "-z"])?
+        if worktrees.split("\0").contains("branch $name") { fail changed_proposal() }
+        return false
+    }
+    if reference.status != 0 || git(repo, ["rev-parse", "--verify", name.clone()])? != oid { fail changed_proposal() }
+    true
+}
+
+priv fn write_proposal(p: Project, ws: Workspace, store: str, preview: Preview, report: BranchProposal)
+    -> str needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let .Some(guard) = std.sys.Fs.try_lock_path("${ws.common}/afterborn.writer")? else { fail busy() }
+    defer guard.release()
+    preflight(p, ws)?
+    let reference = "refs/heads/${report.branch}"
+    let exists = existing_branch(p.root, reference, report.commit)?
+    retain_review(p, ws, store, preview)?
+    if !exists {
+        let _ = git(store, ["update-ref", reference.clone(), report.commit.clone()])?
+        let _ = git(p.root, ["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+            "-c", "fetch.writeCommitGraph=false", "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head",
+            "--no-recurse-submodules", "--no-auto-maintenance", "--refmap=", "--", store.clone(), reference.clone()])?
+    }
+    preflight(p, ws)?
+    if existing_branch(p.root, reference, report.commit)? != exists { fail changed_proposal() }
+    let action = if exists { "verify" } else { "create" }
+    let transaction = "start\noption no-deref\nverify ${ws.branch} ${p.head}\noption no-deref\n$action $reference ${report.commit}\nprepare\ncommit\n"
+    let r = invoke_git(p.root, ["update-ref", "--stdin"], git_env(), transaction)?
+    if r.status != 0 {
+        if !exists && run_git(p.root, ["show-ref", "--verify", "--quiet", reference.clone()])?.status != 1 {
+            fail problem(7, "PROPOSAL_UNCERTAIN", "Git stopped after the local branch may have been created. Inspect $reference before retrying.")
+        }
+        if git(p.root, ["rev-parse", "HEAD"])? != p.head { fail stale() }
+        fail changed_proposal()
+    }
+    if exists { "reused" } else { "created" }
+}
+
+pub fn branch_proposal(q: Request, p: Project, ws: Workspace, store: str, preview: Preview)
+    -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let plan = preview.plan.clone()
+    let outcome = proposal_state(plan)
+    let owners = owner_summary(plan)
+    let subject = if plan.selected_sources.len() == 1 { plan.selected_sources[0].clone() } else { "project sources" }
+    let title = "Update $subject with Afterborn"
+    let report = BranchProposal { plan: plan.clone(), outcome: outcome.clone(), title: title.clone(),
+        body: proposal_body(plan, owners), owners: move owners, diff: reviewed_diff(store, p.head, preview.merged)? }
+    if outcome == "preview" {
+        report.commit = branch_commit(p.root, store, plan, title)?
+        report.branch = "afterborn/update-${report.commit}"
+        let _ = existing_branch(p.root, "refs/heads/${report.branch}", report.commit)?
+        if q.has("--yes") { report.outcome = write_proposal(p, ws, store, preview, report)? }
+    } else if q.has("--yes") && (outcome == "preparation" || outcome == "review") {
+        fail problem(5, "PROPOSAL_REVIEW", "The plan needs separate review or preparation. No branch was created.")
+    }
+    let reply = preview.reply()
+    reply.warnings = rule_warnings(plan.sources)
+    reply.data = std.json.encode(report)
+    if report.outcome == "created" || report.outcome == "reused" {
+        reply.text = "Local branch ${report.outcome}  ${report.branch}\n  ${report.commit}\nYour checkout is unchanged. Review and test this commit before sharing it."
+    } else if report.outcome != "unchanged" {
+        let summary = if report.outcome == "preview" { "Proposed branch  ${report.branch}" }
+            else { "Branch blocked  ${report.outcome}" }
+        reply.text = "$summary\n${report.title}\n\n${report.body}\n\n${reply.text}\n${report.diff}"
+    }
+    reply
+}

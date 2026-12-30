@@ -1,0 +1,243 @@
+namespace afterborn
+
+pub struct Context {
+    values: Map<str, std.json.Value> = Map.new(),
+    hidden: Set<str> = Set.new(),
+    python_literals: bool = false,
+}
+
+pub fn Context.resolve(scope: Context, key: str) -> std.json.Value fails { Fault } {
+    let parts = key.split(".")
+    if parts.is_empty() || parts.len() > 32 { fail invalid_template() }
+    if scope.hidden.contains(parts[0]) {
+        fail problem(5, "HIDDEN_ANSWER", "A disabled, unset or secret answer is unavailable to later conditions and rendering. Check the enabling question first in ordered include rules. Avoid references to disabled or secret answers.")
+    }
+    let .Some(value) = scope.values.lookup(parts[0]) else {
+        fail problem(2, "UNKNOWN_VARIABLE", "Unknown or unset template variable ${quote(key)}.")
+    }
+    for i in 1..parts.len() {
+        value = value.get(parts[i]) catch { _ => fail problem(2, "UNKNOWN_VARIABLE", "Unknown property in ${quote(key)}.") }
+    }
+    value
+}
+
+pub fn Context.condition(scope: Context, raw: str) -> bool fails { Fault } {
+    let text = raw.trim()
+    if text.is_empty() { fail invalid_template() }
+    if text.starts_with("!") { return !scope.boolean(text[1..text.len()].clone().trim())? }
+    let equal = text.find(" == ") ?? text.len()
+    let unequal = text.find(" != ") ?? text.len()
+    let at = std.num.min(equal, unequal)
+    if at < text.len() {
+        let actual = scope.resolve(text[0..at].clone().trim())?
+        let operand = text[at+4..text.len()].clone().trim()
+        let expected = std.json.Value.parse(operand) catch { _ => fail invalid_template() }
+        return (actual == expected) == (at == equal)
+    }
+    scope.boolean(text)?
+}
+
+priv fn Context.boolean(scope: Context, key: str) -> bool fails { Fault } {
+    let .Some(value) = scope.resolve(key)?.as_bool() else { fail input_error("A condition must refer to a boolean answer.") }
+    value
+}
+
+priv fn slug(value: str, sep: str) -> str {
+    let result = ""
+    let boundary = false
+    for c in std.text.lower(value).chars() {
+        if std.text.is_alphanumeric(c) {
+            if boundary { result.push(sep) }
+            result.push_char(c)
+            boundary = false
+        } else if !result.is_empty() { boundary = true }
+    }
+    result
+}
+
+priv fn Context.interpolate(scope: Context, raw: str) -> str fails { Fault } {
+    let parts = raw.split("|")
+    if parts.is_empty() || parts.len() > 12 { fail invalid_template() }
+    let input = scope.resolve(parts[0].trim())?
+    let text = ""
+    let i: u64 = 1
+    if parts.len() > 1 && parts[1].trim() == "json" {
+        text = input.encode()
+        i += 1
+    } else if input.is_array() || input.is_object() || input.is_null() {
+        fail input_error("Use |json or a list loop for a structured answer.")
+    } else if scope.python_literals && input.as_bool() is .Some(flag) {
+        text = if flag { "True" } else { "False" }
+    } else { text = input.as_str() ?? input.encode() }
+    while i < parts.len() {
+        if scope.python_literals && !std.text.is_ascii(text) {
+            fail unsupported_template("a Jinja filter with non-ASCII input")
+        }
+        text = match parts[i].trim() {
+            "slug" | "kebab" => slug(text, "-"),
+            "snake" => slug(text, "_"),
+            "trim" => text.trim(),
+            "lower" => std.text.lower(text),
+            "upper" => std.text.upper(text),
+            _ => fail problem(2, "UNSUPPORTED_FILTER", "Supported filters are json, slug, kebab, snake, trim, lower and upper."),
+        }
+        i += 1
+    }
+    text
+}
+
+pub fn expansion_limit() -> Fault {
+    problem(5, "RENDER_LIMIT", "The template exceeds a size, nesting or expansion limit.")
+}
+
+priv struct Token { kind: str, body: str, last: u64 = 0, other: u64 = 0 }
+
+priv const LITERAL_BYTE: u8 = 1
+priv const EMPTY_BOUNDARY: u8 = 2
+
+priv fn tokens(raw: str, literal: [u8] = "") -> Vec<Token> fails { Fault } {
+    if raw.len() > 4_194_304 { fail expansion_limit() }
+    let list: Vec<Token> = []
+    let stack: Vec<u64> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw.byte(i) != 123 || (raw.byte(i+1) != 123 && raw.byte(i+1) != 37) { i += 1; continue }
+        if !literal.is_empty() && (literal[i] == LITERAL_BYTE || literal[i+1] != 0) { i += 1; continue }
+        if list.len() > 65_536 { fail expansion_limit() }
+        if i > start && raw.byte(i-1) == 92 && (literal.is_empty() || literal[i-1] != LITERAL_BYTE && literal[i] == 0) {
+            list.push(Token { kind: "text", body: raw[start..i-1].clone() })
+            start = i
+            i += 2
+            continue
+        }
+        let control = raw.byte(i+1) == 37
+        let close = if control { "%}" } else { "}}" }
+        let end = std.text.find_sub_in(raw, i+2, raw.len(), close) ?? raw.len()
+        let limit = std.num.min(end+2, raw.len())
+        if !literal.is_empty() && std.bytes.find_byte2(literal, i+2, limit, LITERAL_BYTE, EMPTY_BOUNDARY) < limit {
+            fail problem(2, "INVALID_TEMPLATE", "A replacement inserts answer text inside a template expression. Use the answer directly or escape the opening braces.")
+        }
+        if end == raw.len() { fail invalid_template() }
+        if i > start { list.push(Token { kind: "text", body: raw[start..i].clone() }) }
+        let expr = raw[i+2..end].clone().trim()
+        if expr.is_empty() || expr.len() > 4096 { fail invalid_template() }
+        let next = Token { kind: "value", body: expr.clone() }
+        if control {
+            let command = std.text.splitn(expr, " ", 2)
+            next.kind = command[0].clone()
+            if next.kind == "for" || next.kind == "if" {
+                if command.len() != 2 { fail invalid_template() }
+                if stack.len() >= 32 { fail expansion_limit() }
+                next.body = command[1].trim()
+                stack.push(list.len())
+            } else if expr == "else" {
+                if stack.is_empty() { fail invalid_template() }
+                let at = stack[stack.len()-1]
+                if list[at].kind != "if" || list[at].other != 0 { fail invalid_template() }
+                list[at].other = list.len()
+            } else if expr == "endif" || expr == "endfor" {
+                let at = stack.pop() catch { _ => fail invalid_template() }
+                if expr != "end${list[at].kind}" { fail invalid_template() }
+                list[at].last = list.len()
+            } else { fail problem(2, "UNSUPPORTED_EXPRESSION", "Only if, else and for blocks are supported.") }
+        }
+        list.push(move next)
+        i = end + 2
+        start = i
+    }
+    if !stack.is_empty() { fail invalid_template() }
+    if start < raw.len() { list.push(Token { kind: "text", body: raw[start..raw.len()].clone() }) }
+    list
+}
+
+@derive(Copy)
+pub struct Budget {
+    steps: u64 = 1_000_000,
+    remaining: u64 = 268_435_456,
+}
+
+priv fn append_text(mut out: str, value: str, mut budget: Budget) fails { Fault } {
+    if value.len() > budget.remaining || out.len() + value.len() > 16_777_216 { fail expansion_limit() }
+    budget.remaining -= value.len()
+    out.push(value)
+}
+
+priv struct Expansion {
+    text: str = "",
+    track: bool = false,
+    literal: Vec<u8> = [],
+}
+
+priv fn mark_literal(mut literal: Vec<u8>, start: u64, end: u64) {
+    literal.resize_u8(start, 0)
+    if start == end { literal.push(EMPTY_BOUNDARY) }
+    else { literal.resize_u8(end, LITERAL_BYTE) }
+}
+
+priv fn render_range(parts: Vec<Token>, from: u64, to: u64, scope: Context, mut budget: Budget, mut out: Expansion)
+    fails { Fault } {
+    let i = from
+    while i < to {
+        if budget.steps == 0 { fail expansion_limit() }
+        budget.steps -= 1
+        let token = parts[i].clone()
+        let start = out.text.len()
+        match token.kind {
+            "text" => append_text(mut out.text, token.body, mut budget)?,
+            "value" => append_text(mut out.text, scope.interpolate(token.body)?, mut budget)?,
+            "if" => {
+                let boundary = if token.other == 0 { token.last } else { token.other }
+                if scope.condition(token.body)? {
+                    render_range(parts, i+1, boundary, scope, mut budget, mut out)?
+                } else if token.other != 0 {
+                    render_range(parts, boundary+1, token.last, scope, mut budget, mut out)?
+                }
+                i = token.last
+            }
+            "for" => {
+                let fields = token.body.split(" in ")
+                if fields.len() != 2 || !good_id(fields[0]) || scope.values.contains(fields[0]) || scope.hidden.contains(fields[0]) { fail invalid_template() }
+                let items = scope.resolve(fields[1].trim())?
+                if !items.is_array() { fail input_error("A for loop requires a list.") }
+                if items.len() > 256 || items.len() > budget.steps { fail expansion_limit() }
+                for index in 0..items.len() {
+                    if budget.steps == 0 { fail expansion_limit() }
+                    budget.steps -= 1
+                    let inner = scope.clone()
+                    inner.values.insert(fields[0].clone(), items.at(index) catch { _ => fail invalid_template() })
+                    render_range(parts, i+1, token.last, inner, mut budget, mut out)?
+                }
+                i = token.last
+            }
+            _ => fail invalid_template(),
+        }
+        if out.track {
+            if token.kind == "value" || token.kind != "text" && start == out.text.len() {
+                mark_literal(mut out.literal, start, out.text.len())
+            } else if token.kind == "text" && (token.body.starts_with("{{") || token.body.starts_with("{%")) {
+                mark_literal(mut out.literal, start, start+2)
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn expand_text(raw: str, scope: Context, mut budget: Budget, literal: [u8] = "") -> str fails { Fault } {
+    let parts = tokens(raw, literal)?
+    let output = Expansion {}
+    render_range(parts, 0, parts.len(), scope, mut budget, mut output)?
+    output.text
+}
+
+test "strict blocks, filters, object fields, escaping and CRLF round trip" {
+    let ctx = Context {}
+    ctx.values.insert("enabled", .Bool { value: true })
+    ctx.values.insert("services", std.json.Value.parse("[{\"name\":\"Öä Service\"},{\"name\":\"One  Two\"}]")?)
+    let budget = Budget {}
+    let output = expand_text("{% for item in services %}{% if enabled %}{{ item.name|slug }}\r\n{% else %}{{ missing }}{% endif %}{% endfor %}\\{{ literal }}", ctx, mut budget)?
+    assert output == "öä-service\r\none-two\r\n{{ literal }}"
+    assert (try expand_text("{{ missing }}", ctx, mut budget)).is_err()
+    assert (try expand_text("{% if enabled %}oops{% endfor %}", ctx, mut budget)).is_err()
+    assert (try expand_text("{{ enabled | arbitrary }}", ctx, mut budget)).is_err()
+}

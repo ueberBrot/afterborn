@@ -1,0 +1,194 @@
+namespace afterborn
+
+@derive(std.Json, Eq)
+pub struct Migration { id: str, at: str, kind: str, from: str, to: str }
+
+priv struct DatedStep {
+    version: semver.Version,
+    position: u64,
+    step: Migration,
+}
+
+priv fn invalid_migration() -> Fault {
+    problem(2, "INVALID_MIGRATION", "Use unique [[migrations]] IDs, exact versions and forward rename-answer or rename-path steps. Run afterborn guide migrations.")
+}
+
+priv fn changed_history() -> Fault {
+    problem(5, "MIGRATION_HISTORY", "Keep the accepted migration history unchanged. Restore earlier steps and publish new changes at a later version.")
+}
+
+priv fn version_of(raw: str) -> semver.Version fails { Fault } {
+    if raw.is_empty() || raw.len() > 128 { fail invalid_migration() }
+    semver.Version.parse(raw) catch { _ => fail invalid_migration() }
+}
+
+pub fn inherit_version(prior: Pin, mut pin: Pin) {
+    if prior.revision == pin.revision && prior.recipe_blob == pin.recipe_blob && prior.source.repo == pin.source.repo &&
+        prior.source.subdir == pin.source.subdir && prior.source.renderer == pin.source.renderer && pin.template_version.is_empty() &&
+        (prior.label == pin.label || tag_version(pin).is_none()) {
+        pin.template_version = prior.template_version.clone()
+        if pin.template_version.is_empty() && tag_version(pin).is_none() && tag_version(prior) is .Some(version) {
+            pin.template_version = version.to_str()
+        }
+    }
+}
+
+pub fn define_migrations(doc: toml.Value, mut pin: Pin) fails { Fault } {
+    let rows = table_list(doc, "migrations")?
+    if rows.len() > 128 { fail invalid_migration() }
+    let accepted_version = pin.template_version.clone()
+    pin.template_version = field(doc, "version", "")?
+    pin.migrations = []
+    if pin.template_version.is_empty() {
+        if rows.is_empty() {
+            pin.template_version = move accepted_version
+            return
+        }
+        if tag_version(pin) is .Some(version) { pin.template_version = version.to_str() }
+        else if !accepted_version.is_empty() { pin.template_version = move accepted_version }
+        else { fail invalid_migration() }
+    }
+    let current = version_of(pin.template_version)?
+    let dated: Vec<DatedStep> = []
+    let ids: Set<str> = Set.new()
+    for row in rows {
+        allow_keys(row, "id at kind from to")?
+        let step = Migration { id: field(row, "id", "")?, kind: field(row, "kind", "")?,
+            at: field(row, "at", "")?, from: field(row, "from", "")?, to: field(row, "to", "")? }
+        if !good_id(step.id) || !ids.insert(step.id.clone()) || step.from == step.to { fail invalid_migration() }
+        if step.kind == "rename-answer" {
+            if !good_id(step.from) || !good_id(step.to) { fail invalid_migration() }
+        } else if step.kind == "rename-path" {
+            managed_path(step.from)?
+            managed_path(step.to)?
+        } else { fail invalid_migration() }
+        let version = version_of(step.at)?
+        if version.has_build() || version.cmp_precedence(current) is .Greater { fail invalid_migration() }
+        let position = dated.len()
+        dated.push(DatedStep { version: move version, position, step: move step })
+    }
+    dated.sort_by() { a, b =>
+        let order = a.version.cmp_precedence(b.version)
+        if order is .Equal { a.position.cmp(b.position) } else { order }
+    }
+    let used: Set<str> = Set.new()
+    for row in dated {
+        let step = row.step.clone()
+        if !used.insert("${step.kind}\0${step.from}") || used.contains("${step.kind}\0${step.to}") {
+            fail invalid_migration()
+        }
+        pin.migrations.push(move step)
+    }
+}
+
+pub fn migrations_between(old: Pin, target: Pin) -> Vec<Migration> fails { Fault } {
+    if old.migrations.is_empty() && target.migrations.is_empty() { return [] }
+    let base = if !old.template_version.is_empty() { version_of(old.template_version)? }
+        else if tag_version(old) is .Some(v) { v.clone() }
+        else { fail problem(5, "MIGRATION_BASE", "The accepted template or recipe has no version. Afterborn needs it to decide which migrations to run.") }
+    if target.template_version.is_empty() || version_of(target.template_version)?.cmp_precedence(base) is .Less {
+        if !target.template_version.is_empty() && old.migrations == target.migrations { return [] }
+        fail problem(5, "REVERSE_MIGRATION", "This release would reverse template migrations. Select the accepted version or a newer release.")
+    }
+    let accepted: Vec<Migration> = []
+    let pending: Vec<Migration> = []
+    for step in target.migrations {
+        if version_of(step.at)?.cmp_precedence(base) is .Greater { pending.push(step.clone()) }
+        else { accepted.push(step.clone()) }
+    }
+    if accepted != old.migrations { fail changed_history() }
+    pending
+}
+
+pub fn migrate_answers(previous: Vec<Answer>, steps: Vec<Migration>, questions: Vec<Question>, target: str) -> Vec<Answer> fails { Fault } {
+    if steps.is_empty() { return previous.clone() }
+    let answers = previous.clone()
+    let renamed: Map<str, str> = Map.new()
+    for step in steps {
+        if step.kind != "rename-answer" || lookup_answer(answers, step.from).is_none() { continue }
+        if lookup_answer(answers, step.to).is_some() {
+            fail problem(5, "MIGRATION_COLLISION", "Migration ${quote(step.id)} would replace another saved answer. Provide an unambiguous migration.")
+        }
+        for i in 0..answers.len() {
+            if answers[i].key == step.from {
+                answers[i].key = step.to.clone()
+                let _ = renamed.remove(step.from)
+                renamed.insert(step.to.clone(), step.at.clone())
+            }
+        }
+    }
+    for question in questions { if !question.secret { let _ = renamed.remove(question.key) } }
+    for answer in answers {
+        let .Some(at) = renamed.lookup(answer.key) else { continue }
+        let advice = if version_of(at)?.cmp_precedence(version_of(target)?) is .Less {
+            "Update to $at first if available, or provide a migration to a public question."
+        } else { "Provide a migration to a public question." }
+        fail problem(2, "INVALID_MIGRATION", "The target has no public question ${quote(answer.key)} for the saved answer renamed at $at. $advice")
+    }
+    answers
+}
+
+pub fn migrate_path(path: str, steps: Vec<Migration>) -> str {
+    let result = path.clone()
+    for step in steps {
+        if step.kind == "rename-path" && step.from == result { result = step.to.clone() }
+    }
+    result
+}
+
+test "tag baselines accept forward steps in stable order and reject ambiguous histories" {
+    let old = Pin { source: Source { id: "app", repo: "repo" }, label: "refs/tags/v1.1.0", revision: "old" }
+    let next = old.clone()
+    next.label = "refs/tags/v2.0.0"
+    let steps = """
+[[migrations]]
+id = "to-b"
+at = "2.0.0"
+kind = "rename-path"
+from = "a"
+to = "b"
+[[migrations]]
+id = "to-c"
+at = "2.0.0"
+kind = "rename-path"
+from = "b"
+to = "c"
+"""
+    define_migrations(toml.parse(steps)?, mut next)?
+    assert next.template_version == "2.0.0"
+    let forward = migrations_between(old, next)?
+    assert forward.len() == 2
+    assert migrate_path("a", forward) == "c"
+    assert migrations_between(next, next)?.is_empty()
+    for invalid in [
+        std.text.replace(steps, "to-c", "to-b"),
+        std.text.replace(steps, "2.0.0", "3.0.0"),
+        std.text.replace(steps, "\"c\"", "\"a\""),
+        std.text.replace(steps, "\"c\"", "\"../escape\""),
+        std.text.replace(steps, "rename-path", "shell"),
+    ] {
+        let changed = old.clone()
+        changed.label = next.label.clone()
+        let doc = toml.parse(invalid)?
+        assert (try define_migrations(doc, mut changed)).is_err()
+    }
+}
+
+test "saved answers cannot be overwritten or lost during a rename" {
+    let step = Migration { id: "move", from: "a", to: "b", at: "2.0.0", kind: "rename-answer" }
+    let both = answer_map(as_value(toml.parse("a=1\nb=2")?)?)?
+    let .Err(collision) = try migrate_answers(both, [step.clone()], [], "2.0.0") else { fail invalid_migration() }
+    assert collision.code == "MIGRATION_COLLISION"
+    let one = answer_map(as_value(toml.parse("a=1")?)?)?
+    assert (try migrate_answers(one, [step], [], "2.0.0")).is_err()
+}
+
+pub fn classify_migrations(mut change: RevisionChange, old: Pin, target: Pin) fails { Fault } {
+    change.migrations = migrations_between(old, target)?
+    if !change.migrations.is_empty() { change.review = true }
+    if !old.template_version.is_empty() && !target.template_version.is_empty() &&
+        version_of(target.template_version)?.cmp_precedence(version_of(old.template_version)?) is .Less {
+        change.review = true
+        change.kind = "downgrade"
+    }
+}

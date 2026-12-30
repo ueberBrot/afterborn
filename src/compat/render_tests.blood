@@ -1,0 +1,148 @@
+namespace afterborn
+
+test "YAML imports keep integer answers distinct from quoted text, including beyond 64 bits" {
+    let answers = read_context("count: -9007199254740991\nlabel: '42'\n", false)?
+    assert answers[0].value.as_i64() == .Some(-9007199254740991)
+    assert context_str(answers, "label")? == "42"
+    for raw in ["9007199254740992", "18446744073709551616", "-9223372036854775809", "0x10000000000000000", "0o2000000000000000000000"] {
+        let .Err(err) = try read_context("id: $raw\n", false) else { assert false; return }
+        assert err.code == "UNSUPPORTED_TEMPLATE"
+        let quoted = read_context("id: '$raw'\n", false)?
+        assert context_str(quoted, "id")? == raw
+    }
+}
+
+priv fn block_questions() -> Vec<Question> fails { Fault } {
+    let doc = Imported { cookie: false }
+    configure_import(mut doc, read_context("enabled: true\nloop: false\nnames: { type: yaml, default: [one, two] }\n", false)?, "copier.yaml", true)?
+    doc.questions
+}
+
+test "imported loops and both condition branches preserve literal data and obey the native budget" {
+    let questions = block_questions()?
+    let text = "{% for name in names %}{% if not enabled %}no{% else %}{{ name }}{% endif %}\n{% endfor %}"
+    let translated = translate_jinja(text, false, questions, true)?
+    verify.property(seed: 18341, trials: 120) { mut t =>
+        let flag = t.bool()
+        let count = t.pick(30)
+        let items = std.buf.new<std.json.Value>()
+        let expected = ""
+        for i in 0..count {
+            let literal = ["{{ enabled }}", "{% if x %}", "ü$i", "", "\r\n", " $i "][t.pick(6)]
+            items.push(.Str { value: literal.clone() })
+            expected.push(if flag { literal.clone() } else { "no" })
+            expected.push("\n")
+        }
+        let ctx = Context { python_literals: true }
+        ctx.values.insert("enabled", .Bool { value: flag })
+        ctx.values.insert("names", .List { items: move items })
+        let budget = Budget {}
+        let too_small = Budget { steps: count }
+        let .Ok(output) = try expand_text(translated, ctx, mut budget) else { return false }
+        output == expected && (try expand_text(translated, ctx, mut too_small)).is_err()
+    }
+}
+
+test "imports reject unsupported syntax and loop bindings even in inactive branches" {
+    let q = block_questions()?
+    for raw in [
+        "{% if names %}yes{% endif %}", "{% if !enabled %}yes{% endif %}",
+        "{% if enabled %}yes{% else %}{{ missing }}{% endif %}",
+        "{% if enabled %}{{ names }}{% endif %}", "{% if enabled %}x{% endfor %}",
+        "{% for name in enabled %}x{% endfor %}", "{% for enabled in names %}x{% endfor %}",
+        "{% for n in names %}{% for n in names %}x{% endfor %}{% endfor %}",
+        "{{ names }}", "{% for n in names %}{{ loop.index }}{% endfor %}",
+        "{% for n in names %}{% if loop %}yes{% endif %}{% endfor %}",
+        "{% for n in names %}{% if enabled %}yes{% else %}{{ loop }}{% endif %}{% endfor %}",
+        "{% for n in names %}x{% endfor %}{{ n }}",
+        "{%- if enabled -%}x{% endif %}", "{% include 'extra' %}", "{# ignored #}",
+    ] {
+        let .Err(err) = try translate_jinja(raw, false, q, true) else { fail invalid_template() }
+        assert err.code == "UNSUPPORTED_TEMPLATE"
+    }
+    assert (try translate_jinja("{% if enabled %}x{% endif %}", false)).is_err()
+    assert (try translate_jinja("{% if enabled %}x{% endif %}", true, q, true)).is_err()
+}
+
+test "inspection rejects list interpolation in file bodies, filenames and later defaults" {
+    for which in ["body", "path", "default"] {
+        let config = "names: [one, two]\n"
+        if which == "default" { config.push("label: '{{ names }}'\n") }
+        let path = if which == "path" { "{{ names }}.jinja" } else { "label.jinja" }
+        let body = if which == "body" { "{{ names }}" } else { "label" }
+        let files: Vec<Blob> = [
+            Blob { path: "copier.yaml", mode: "100644", origin: "copier.yaml", bytes: std.bytes.of_str(config) },
+            Blob { path: path.clone(), mode: "100644", origin: path.clone(), bytes: std.bytes.of_str(body) },
+        ]
+        assert !import_template(files, "copier")?.report.native
+    }
+}
+
+priv fn import_refusal(files: Vec<Blob>, pin: Pin, options: RenderOptions) -> str
+    needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let candidate = pin.clone()
+    try { let _ = render_import(files, mut candidate, options)?; "" } catch {
+        Fault { code: "UNSUPPORTED_TEMPLATE", message, .. } => message,
+        _ => ?,
+    }
+}
+
+test "Cookiecutter can reproduce mixed line endings only for the previously pinned template" {
+    provide { std.sys.Stdio.Capture } {
+        let path = "{{ cookiecutter.app }}/notes"
+        let files: Vec<Blob> = [
+            Blob { path: "cookiecutter.json", origin: "cookiecutter.json", mode: "100644",
+                bytes: std.bytes.of_str("{\"app\":\"Ledger\"}") },
+            Blob { path: path.clone(), origin: path.clone(), mode: "100644",
+                bytes: std.bytes.of_str("{{ cookiecutter.app }}\r\nsecond\n") },
+        ]
+        let source = Source { id: "app", repo: "../starter", renderer: "cookiecutter", selector: "main" }
+        let pin = Pin { source, label: "refs/heads/main", revision: "locked",
+            answers: [Answer { key: "app", value: .Str { value: "Ledger" } }] }
+        let restored = render_import(files, mut pin, RenderOptions { historical: true })?
+        assert text_input(restored[0])? == "Ledger\r\nsecond\n"
+        let opts = RenderOptions { base: .Some(pin.clone()), previous: pin.answers.clone() }
+        pin.source.selector = "refs/heads/main"
+        let unchanged = render_import(files, mut pin, opts)?
+        assert unchanged[0].bytes == restored[0].bytes
+        let changed = opts.clone()
+        changed.inputs.data = [Answer { key: "app", value: .Str { value: "Orders" } }]
+        assert import_refusal(files, pin, changed)?.contains("mixed newlines")
+        let candidate = pin.clone()
+        candidate.source.dest = "other"
+        assert import_refusal(files, candidate, opts)?.contains("mixed newlines")
+        pin.revision = "next"
+        assert import_refusal(files, pin, opts)?.contains("mixed newlines")
+    }
+}
+
+test "an unused dynamic choice cannot block exact replay or authorize a new import" {
+    provide { std.sys.Stdio.Capture } {
+        let path = "{{ cookiecutter.app }}/kind"
+        let files: Vec<Blob> = [
+            Blob { path: "cookiecutter.json", origin: "cookiecutter.json", mode: "100644",
+                bytes: std.bytes.of_str("{\"app\":\"Ledger\",\"kind\":[\"api\",\"{% if enabled %}web{% endif %}\"],\"role\":[\"user\",\"admin{# hidden #}\"]}") },
+            Blob { path: path.clone(), origin: path.clone(), mode: "100644", bytes: std.bytes.of_str("{{ cookiecutter.kind }}") },
+        ]
+        let pin = Pin { source: Source { id: "app", repo: "../starter", renderer: "cookiecutter" },
+            label: "refs/heads/main", revision: "locked", answers: [
+                Answer { key: "app", value: .Str { value: "Ledger" } },
+                Answer { key: "kind", value: .Str { value: "api" } },
+                Answer { key: "role", value: .Str { value: "user" } },
+            ] }
+        let opts = RenderOptions { base: .Some(pin.clone()), previous: pin.answers.clone() }
+        let inspection = import_template(files, "cookiecutter")?
+        assert !inspection.report.native
+        let issues = std.text.join(inspection.report.requirements, "\n")
+        assert issues.contains("question configuration kind,") && issues.contains("question configuration role,")
+        assert [q.key.clone() for q in inspection.questions] == ["app"]
+        let restored = render_import(files, mut pin, opts)?
+        assert text_input(restored[0])? == "api"
+        assert import_refusal(files, pin, RenderOptions {})?.contains("literal labels")
+        let changed = opts.clone()
+        changed.inputs.data = [Answer { key: "app", value: .Str { value: "Orders" } }]
+        assert import_refusal(files, pin, changed)?.contains("literal labels")
+        pin.revision = "different"
+        assert import_refusal(files, pin, opts)?.contains("literal labels")
+    }
+}

@@ -1,0 +1,92 @@
+namespace afterborn
+
+test "a superseded generation survives two overlapping leases and a competing writer" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("afterborn-cache-check-")?
+        defer temp.close()?
+        let entry = temp.path()
+        let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let current = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        for id in [old.clone(), current.clone()] {
+            private_dir("$entry/$id")?
+            std.sys.Fs.make_dir_all("$entry/$id/repository/objects")?
+            write_new("$entry/$id/repository/HEAD", "ref: refs/heads/main\n", 384)?
+            write_new("$entry/$id/generation", id, 384)?
+        }
+        write_new("$entry/current", old, 384)?
+        let report = CacheReport { mode: "pruned" }
+        simulate_writer(entry, mut report)?
+        assert report.busy == 1 && report.removed == 0
+        let unrelated = "$entry/cccccccccccccccccccccccccccccccc"
+        write_new(unrelated, "unrelated", 384)?
+        publish_with_unknown(entry, current, old)?
+        std.sys.Fs.remove(unrelated)?
+        overlap_readers(entry, current, old, mut report)?
+        inspect_partition(entry, mut report)?
+        assert report.candidates == 1 && report.removed == 1 && report.reclaimable_bytes > 32
+        assert optional_stat("$entry/$old")?.is_none() && current_generation(entry)? == "$entry/$current/repository"
+        reclaim(entry, current)?
+        assert current_generation(entry)? == "$entry/$current/repository"
+    }
+}
+
+priv fn publish_with_unknown(entry: str, current: str, old: str) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let guard = borrow_generation(current_generation(entry)?)?
+    defer guard.release()
+    std.sys.Fs.write_atomic("$entry/current", current)?
+    reclaim(entry, current)?
+    assert read_text("$entry/cccccccccccccccccccccccccccccccc")? == "unrelated"
+    std.sys.Fs.write_atomic("$entry/current", old)?
+}
+
+priv fn simulate_writer(entry: str, mut report: CacheReport) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let guard = std.sys.Fs.lock_path("$entry/lock")?
+    defer guard.release()
+    inspect_partition(entry, mut report)?
+}
+
+priv fn overlap_readers(entry: str, current: str, old: str, mut report: CacheReport)
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let first = borrow_generation(current_generation(entry)?)?
+    defer first.release()
+    publish_while_reading(entry, current, old)?
+    inspect_partition(entry, mut report)?
+    assert report.busy == 2 && report.removed == 0 && optional_stat("$entry/$old")?.is_some()
+}
+
+priv fn publish_while_reading(entry: str, current: str, old: str) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let second = borrow_generation(current_generation(entry)?)?
+    defer second.release()
+    std.sys.Fs.write_atomic("$entry/current", current)?
+    reclaim(entry, current)?
+    assert optional_stat("$entry/$old")?.is_some()
+}
+
+test "a linked superseded reader protects its entire partition until release" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("afterborn-leased-")?
+        defer temp.close()?
+        let entry = temp.path()
+        let first = "11111111111111111111111111111111"
+        let second = "22222222222222222222222222222222"
+        let active = "33333333333333333333333333333333"
+        for id in [first.clone(), second.clone(), active.clone()] {
+            private_dir("$entry/$id")?
+            std.sys.Fs.make_dir_all("$entry/$id/repository/objects")?
+            write_new("$entry/$id/repository/HEAD", "ref: refs/heads/main\n", 384)?
+            write_new("$entry/$id/generation", id, 384)?
+            write_new("$entry/$id/.reader.lock", "", 384)?
+        }
+        write_new("$entry/current", active, 384)?
+        write_new("$entry/.lock.lock", "", 384)?
+        std.sys.Fs.symlink("$entry/$first/repository/objects", "$entry/$second/repository/objects/de")?
+        let lease = borrow_generation("$entry/$second/repository")?
+        defer lease.release()
+        reclaim(entry, active)?
+        let report = CacheReport { mode: "pruned" }
+        inspect_partition(entry, mut report)?
+        assert report.busy == 1 && report.removed == 0
+        assert std.sys.Fs.exists("$entry/$second/repository/objects/de")?
+        assert std.sys.Fs.exists("$entry/$first/repository/HEAD")?
+    }
+}

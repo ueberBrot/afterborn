@@ -1,0 +1,121 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct Suggestion { argv: Vec<str>, reason: str }
+
+pub fn Reply.next_actions(reply: Reply, command: str) -> Vec<Suggestion> {
+    let state = reply.state.clone()
+    let code = reply.code.clone()
+    if code == "CANCELLED" { return [] }
+    if !reply.preview_guide.is_empty() && state == "ok" {
+        return [Suggestion { argv: ["afterborn", "guide", reply.preview_guide.clone(), "--json"], reason: "Review the next steps before applying this preview." }]
+    }
+    if code == "USAGE" && command != "unknown" || stale_preview(code, command) || code == "UNSAFE_PATH" && reply.text == CURRENT_DESTINATION {
+        return [Suggestion { argv: ["afterborn", "help", command.clone(), "--json"], reason: "See the accepted operands, examples and flags for this command." }]
+    }
+    if code.starts_with("PROPOSAL_") || code == "STALE_PLAN" && command == "propose" {
+        return [Suggestion { argv: ["afterborn", "guide", "proposals", "--json"], reason: "Review branch identity, blocked changes and the local approval workflow." }]
+    }
+    if code.starts_with("PROVIDER_") || code == "DISCOVERY_OFFLINE" {
+        return [Suggestion { argv: ["afterborn", "guide", "discovery", "--json"], reason: "Verify the selected API, access requirements, and direct Git alternative." }]
+    }
+    if code == "INVALID_REGISTRY" || code == "UNKNOWN_ALIAS" || code.starts_with("REGISTRY_") {
+        return [Suggestion { argv: ["afterborn", "guide", "registry", "--json"], reason: "Verify the catalog, source and selection policy." }]
+    }
+    if code == "UNSUPPORTED_TEMPLATE" || code == "RENDERER_UNAVAILABLE" {
+        return [Suggestion { argv: ["afterborn", "guide", "compatibility", "--json"], reason: "Check the supported formats and convert unsupported expressions before trying again." }]
+    }
+    if code == "TASK_UNCERTAIN" || code == "TASK_RECORDED" || code == "TASK_FAILED" && reply.text == RECORDED_REPORT_FAILURE {
+        return [Suggestion { argv: ["afterborn", "task", "status", "--json"], reason: "Inspect recorded effects before taking action." }]
+    }
+    if code == "TASK_BASE_MISSING" {
+        return [Suggestion { argv: ["afterborn", "task", "restore", "--dry-run", "--json"], reason: "Inspect missing baseline outputs before approving a local restoration." }]
+    }
+    if code.starts_with("TASK_") || code == "PREPARATION_REQUIRED" || code == "INVALID_TASK" {
+        return [Suggestion { argv: ["afterborn", "guide", "tasks", "--json"], reason: "Review the isolation and approval procedure." }]
+    }
+    if state == "pending_conflict" || code == "RECOVERY_REQUIRED" || code == "BUSY" ||
+        code == "UNRESOLVED" || code == "UNSTAGED_EDITS" || code == "RESOLUTION_CHANGED" || code == "OUT_OF_SCOPE" {
+        return [
+            Suggestion { argv: ["afterborn", "status", "--json"], reason: "Inspect the existing operation." },
+            Suggestion { argv: ["afterborn", "guide", "recovery", "--json"], reason: "Review manual recovery before changing files." },
+        ]
+    }
+    if state == "would_conflict" || code == "STALE_PLAN" || code == "CONFIRMATION_REQUIRED" {
+        return [Suggestion { argv: ["afterborn", "guide", "update", "--json"], reason: "Review the proposal and request a decision." }]
+    }
+    if code == "REMOTE_UNAVAILABLE" || code == "INVALID_REMOTE" || code == "OFFLINE_MISS" {
+        return [Suggestion { argv: ["afterborn", "guide", "sources", "--json"], reason: "Check transport and authentication." }]
+    }
+    if code == "DIRTY" || code == "UNTRACKED_COLLISION" {
+        return [Suggestion { argv: ["git", "status", "--short"], reason: "Identify local edits and untracked files." }]
+    }
+    if code == "GIT_UNAVAILABLE" || code == "GIT_UNSUPPORTED" {
+        return [Suggestion { argv: ["afterborn", "doctor", "--json"], reason: "Verify Git capabilities." }]
+    }
+    if "INVALID_POLICY DECISION_REQUIRED PROTECTED_PATH OVERLAPPING_OWNER OVERLAPPING_KEYS UNSAFE_STRUCTURE INVALID_BLOCK".split(" ").contains(code) {
+        return [Suggestion { argv: ["afterborn", "guide", "ownership", "--json"], reason: "Review the policy and exact path-specific decision." }]
+    }
+    if code == "AMBIGUOUS_MOVE" || code == "CONFLICT_PARENT" || code.contains("MIGRATION") {
+        return [Suggestion { argv: ["afterborn", "guide", "migrations", "--json"], reason: "Check how to handle renamed files and versioned changes." }]
+    }
+    if code == "REVISION_REVIEW" {
+        return [Suggestion { argv: ["afterborn", "guide", "update", "--json"], reason: "Review the update and path-specific decisions." }]
+    }
+    if code == "NO_BASE" || code == "NOT_A_PROJECT" || code == "BASE_ANSWERS" {
+        return [Suggestion { argv: ["afterborn", "guide", "adoption", "--json"], reason: "Identify the historical version." }]
+    }
+    if code == "INVALID_ANSWER" || code == "MISSING_ANSWER" || code == "HIDDEN_ANSWER" ||
+        code == "TEMPLATE_TEST_FAILED" || code == "AMBIGUOUS_RENDERER" || code == "INVALID_TEMPLATE" {
+        return [Suggestion { argv: ["afterborn", "guide", "templates", "--json"], reason: "Check template inputs and author cases." }]
+    }
+    if code == "OVERLAPPING_PATH" || code == "INVALID_BINDING" || code == "PROJECT_OWNED" || code == "OWNER_TRANSFER" {
+        return [Suggestion { argv: ["afterborn", "guide", "layers", "--json"], reason: "Check source ownership and bindings." }]
+    }
+    if code == "UNKNOWN_TOPIC" {
+        return [Suggestion { argv: ["afterborn", "guide", "list", "--json"], reason: "List available topics." }]
+    }
+    if state == "error" {
+        return [Suggestion { argv: ["afterborn", "--help-all", "--json"], reason: "Discover supported commands and flags." }]
+    }
+    if command == "init" || command == "adopt" || command == "add" || command == "remove" || command == "update" {
+        return [Suggestion { argv: ["afterborn", "status", "--json"], reason: "Inspect the project in its own directory." }]
+    }
+    []
+}
+
+pub fn color_enabled(mode: str, fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if std.sys.Env.var("NO_COLOR").is_some() || mode == "never" { return false }
+    if mode == "always" { return true }
+    if std.sys.Env.var("TERM") == .Some("dumb") { return false }
+    std.sys.ColorMode.Auto.is_enabled(fd)
+}
+
+pub fn terminal_text(reply: Reply, enabled: bool) -> str {
+    let safe = ""
+    for c in reply.text.chars() {
+        if c == '\n' || c == '\t' || c >= ' ' && (c < '\u{7f}' || c > '\u{9f}') { safe.push_char(c) }
+        else { safe.push("�") }
+    }
+    if !enabled { return safe }
+    let styled = ""
+    let first = true
+    for line in safe.lines() {
+        let tone = if first && reply.code == "CANCELLED" { "1;33" }
+            else if first && reply.state == "error" { "1;31" }
+            else if line.starts_with("  conflict") || line.starts_with("Conflicts") || reply.status == 4 && first { "1;33" }
+            else if line.starts_with("  apply") || line.starts_with("  add") || line.starts_with("+") { "32" }
+            else if line.starts_with("-") { "31" }
+            else if line.starts_with("  merged") || line.starts_with("  Fix ") { "36" }
+            else if line == "Projects" || line == "Updates" || line == "Sources" || line == "Tools" ||
+                line == "Options" || line == "Examples" || line == "Global options" { "1;35" }
+            else if line.starts_with("  --") { "36" }
+            else if first || line.starts_with("  afterborn ") || line.starts_with("Usage    ") { "1;36" }
+            else { "" }
+        if !first { styled.push("\n") }
+        first = false
+        if tone.is_empty() { styled.push(line) }
+        else { styled.push("\u{1b}[${tone}m$line\u{1b}[0m") }
+    }
+    styled
+}

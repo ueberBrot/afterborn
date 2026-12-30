@@ -1,0 +1,233 @@
+namespace afterborn
+
+priv fn update_child(root: str, before: str, head: str, reconcile: bool) -> str needs { std.sys.Host } fails { Fault } {
+    let child = head.clone()
+    if reconcile {
+        let distance = git(root, ["rev-list", "--first-parent", "--count", "$before..$head", "--"])?
+        let count = std.num.parse_u64(distance) catch { _ => fail recover_needed() }
+        if count > 1 { child = git(root, ["rev-parse", "$head~${count - 1}"])? }
+    }
+    if git(root, ["rev-list", "-1", "--parents", child.clone(), "--"])? != "$child $before" {
+        fail problem(7, "RECOVERY_REQUIRED", "Expected a single-parent update directly after $before. Inspect git log --first-parent on the original branch.")
+    }
+    child
+}
+
+priv fn check_update_lock(root: str, commit: str, expected: str) needs { std.sys.Host } fails { Fault } {
+    let lock = run_git(root, ["rev-parse", "--verify", "--quiet", "$commit:afterborn.lock"])?
+    if lock.status != 0 || lock.scalar()? != expected {
+        fail problem(7, "RECOVERY_REQUIRED", "Commit $commit does not contain the proposed afterborn.lock. Inspect its changes before recovering.")
+    }
+}
+
+priv fn reviewed_paths(p: Project, op: Pending, tree: str) -> bool needs { std.sys.Host } fails { Fault } {
+    let allowed: Set<str> = Set.new()
+    for path in op.paths { let _ = allowed.insert(path.clone()) }
+    for path in changed_paths(p.root, op.before, tree)? {
+        if !allowed.contains(path) { return false }
+    }
+    true
+}
+
+priv fn finish(p: Project, ws: Workspace, op: Pending, reconcile: bool = false, review: str = "") -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let head = git(p.root, ["rev-parse", "HEAD"])?
+    if reconcile && head != p.head { fail recover_needed() }
+    let child = update_child(p.root, op.before, head, reconcile)?
+    check_update_lock(p.root, child, op.target_lock)?
+    if head != child { check_update_lock(p.root, head, op.target_lock)? }
+    let tree = git(p.root, ["rev-parse", "$child^{tree}"])?
+    if !op.matches_tree(p.root, tree)? || !op.conflicts.is_empty() && !reviewed_paths(p, op, tree)? {
+        fail problem(7, "RECOVERY_REQUIRED", "Commit $child differs outside the reviewed resolution. Inspect git show $child before recovering.")
+    }
+    let changed = !op.result_tree.is_empty() && tree != op.result_tree
+    if changed && (!op.cli_resolution || op.conflicts.is_empty()) {
+        fail problem(7, "RECOVERY_REQUIRED", "Commit $child differs from the approved tree. Inspect git diff ${op.result_tree} $child before recovering.")
+    }
+    verify_namespace(p.root, tree)?
+    if !git(p.root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"])?.is_empty() {
+        fail problem(7, "RECOVERY_REQUIRED", "Tracked changes remain after the update. Preserve them and retry with a clean checkout.")
+    }
+    if !marker(p)?.is_empty() || git(p.root, ["symbolic-ref", "HEAD"])? != op.branch ||
+        git(p.root, ["rev-parse", "HEAD"])? != head { fail recover_needed() }
+    if !changed && !review.is_empty() { fail usage("This commit matches the staged resolution. Run afterborn update --continue without --review.") }
+    if changed && (!reconcile || op.resolution_commit != child || review != child) {
+        if op.resolution_commit == child { fail problem(7, "RECOVERY_REQUIRED", op.review_advice()) }
+        let candidate = op.clone()
+        candidate.resolution_commit = child.clone()
+        candidate.persist(ws)?
+        fail problem(7, "RECOVERY_REQUIRED", candidate.review_advice())
+    }
+    cleanup(p, ws, op)?
+    let message = if child == head { "Updated project to $child" } else { "Verified update $child. Kept later commits through $head." }
+    Reply { text: move message, data: "{\"changed\":true,\"planId\":${quote(op.id)},\"before\":${quote(op.before)},\"after\":${quote(child)},\"acceptedLock\":${quote(op.target_lock)}}" }
+}
+
+priv fn resolve(p: Project, ws: Workspace, op: Pending, approval: str, review: str) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let picked = marker(p)?
+    if picked != op.change {
+        if picked.is_empty() && p.head != op.before { return finish(p, ws, op, approval.is_empty(), review)? }
+        fail recover_needed()
+    }
+    if p.head != op.before { fail recover_needed() }
+    if !review.is_empty() { fail usage("Git has yet to commit the resolution. Stage the resolved files and run afterborn update --continue without --review.") }
+    if !unmerged(p)?.is_empty() { fail problem(4, "UNRESOLVED", "Resolve and stage every conflict before continuing.") }
+    if run_git(p.root, ["diff", "--no-ext-diff", "--quiet", "--"])?.status != 0 {
+        fail problem(5, "UNSTAGED_EDITS", "Review the unstaged changes before continuing.")
+    }
+    let tree = git(p.root, ["write-tree"])?
+    if !approval.is_empty() && !approval.ends_with(":$tree") { fail approval_required() }
+    if git(p.root, ["rev-parse", "$tree:afterborn.lock"])? != op.target_lock { fail problem(5, "LOCK_CHANGED", "Restore the proposed lock before continuing.") }
+    let flexible = !op.conflicts.is_empty() && (op.result_tree.is_empty() || op.cli_resolution || !approval.is_empty())
+    if !flexible && tree != op.result_tree {
+        if !op.conflicts.is_empty() {
+            fail problem(5, "OUT_OF_SCOPE", "Restore the approved resolution or review the staged changes and start a new MCP session with --approve-continue ${op.id}.")
+        }
+        fail problem(5, "OUT_OF_SCOPE", "Restore the approved tree before retrying this commit.")
+    }
+    if !reviewed_paths(p, op, tree)? || !op.matches_tree(p.root, tree)? {
+        fail problem(5, "OUT_OF_SCOPE", "Restore the reviewed content outside the conflicted files.")
+    }
+    verify_namespace(p.root, tree)?
+    let final_op = op.clone()
+    final_op.result_tree = tree.clone()
+    final_op.resolution_commit = ""
+    final_op.cli_resolution = approval.is_empty() && flexible
+    let result = if approval.is_empty() {
+        final_op.persist(ws)?
+        run_git(p.root, ["-c", "user.useConfigOnly=true", "cherry-pick", "--continue"])?
+    } else {
+        approved_continue(p, ws, final_op)?
+    }
+    if result.status != 0 { fail recover_needed() }
+    finish(p, ws, final_op)?
+}
+
+priv fn abandon(p: Project, ws: Workspace, op: Pending) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if p.head != op.before { fail recover_needed() }
+    let picked = marker(p)?
+    if !picked.is_empty() {
+        if picked != op.change { fail recover_needed() }
+        if !can_abort(p, op)? {
+            if conflict_parent(p.root, op.before, op.conflicts)? is .Some(path) {
+                fail problem(7, "RECOVERY_REQUIRED", "Git cannot safely restore ${quote(path)} over a conflict. Resolve and stage the listed files, then run afterborn update --continue.")
+            }
+            fail problem(5, "RESOLUTION_CHANGED", "Abort would overwrite edits made during resolution. Preserve your edits before using Git to abort.")
+        }
+        check_collisions(p, op.paths)?
+        let _ = git(p.root, ["cherry-pick", "--abort"])?
+    }
+    if !marker(p)?.is_empty() || git(p.root, ["rev-parse", "HEAD"])? != op.before ||
+        !git(p.root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"])?.is_empty() ||
+        !accepted_controls(p)? { fail recover_needed() }
+    cleanup(p, ws, op)?
+    Reply { text: "Restored ${op.before}", state: "aborted", data: "{\"pending\":false,\"after\":${quote(op.before)}}" }
+}
+
+pub fn recover(q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    recover_project(open_project(true)?, q)?
+}
+
+pub fn recover_project(p: Project, q: Request, approval: str = "") -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let ws = workspace(p)?
+    let .Some(guard) = std.sys.Fs.try_lock_path("${ws.common}/afterborn.writer")? else { fail busy() }
+    defer guard.release()
+    no_foreign_operation(ws)?
+    let op = pending(ws)?
+    if !approval.is_empty() && recovery_scope(p, ws, op, q.has("--continue"))? != approval { fail approval_required() }
+    if !marker(p)?.is_empty() {
+        if !holds_change(p, op)? { fail recover_needed() }
+    }
+    if q.has("--abort") { return abandon(p, ws, op)? }
+    resolve(p, ws, op, approval, q.value("--review"))?
+}
+
+priv fn start_update(p: Project, ws: Workspace, repo: str, preview: Preview)
+    -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let plan = preview.plan.clone()
+    let op = Pending { format: 2, id: plan.plan_id.clone(), branch: ws.branch.clone(), before: p.head.clone(), change: preview.change.clone(),
+        reviewed: plan.reviewed_entries.clone(), target_lock: plan.proposed_lock.clone(), result_tree: plan.expected_tree.clone(), paths: preview.files.clone(), conflicts: plan.conflicts.clone() }
+    let name = op.ref_path()
+    let _ = git(repo, ["update-ref", name.clone(), op.change.clone()])?
+    if run_git(p.root, ["show-ref", "--quiet", "--verify", name.clone()])?.status != 1 { fail busy() }
+    op.persist(ws)?
+    let transfer = run_git(p.root, ["-c", "protocol.file.allow=always", "-c", "fetch.writeCommitGraph=false", "fetch", "--no-tags", "--no-write-fetch-head",
+        "--no-recurse-submodules", "--no-auto-maintenance", "--", repo.clone(), "$name:$name"])?
+    if transfer.status != 0 || git(p.root, ["rev-parse", name.clone()])? != op.change { fail recover_needed() }
+    check_workspace(p, ws)?
+    check_prune(p, preview.policy)?
+    check_collisions(p, preview.files)?
+    let applied = run_git(p.root, ["-c", "user.useConfigOnly=true", "-c", "rerere.enabled=false", "cherry-pick", "--no-edit", op.change.clone()])?
+    if applied.status == 0 {
+        if !plan.conflicts.is_empty() { fail recover_needed() }
+        return finish(p, ws, op)?
+    }
+    let stages = parse_stages(git(p.root, ["ls-files", "--unmerged", "-z"])?)?
+    if stages.is_empty() || marker(p)? != op.change || stages != plan.stages || git(p.root, ["rev-parse", "HEAD"])? != op.before {
+        fail recover_needed()
+    }
+    let initial = observed_state(p, op)?
+    if !untouched_pick(p, op)? || observed_state(p, op)? != initial { fail recover_needed() }
+    op.observed = initial.clone()
+    op.persist(ws)?
+    let response = operation_reply(p, ws)?
+    response.status = 4
+    response.state = "pending_conflict"
+    response
+}
+
+pub fn retain_review(p: Project, ws: Workspace, repo: str, preview: Preview)
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let target = run_git(repo, ["cat-file", "blob", "${preview.change}:afterborn.lock"])?
+    let config = run_git(repo, ["cat-file", "blob", "${preview.change}:afterborn.toml"])?
+    if target.status != 0 || config.status != 0 { fail stale() }
+    let candidate = parse_lock(target.text()?)?
+    let newer = merge_preview(repo, p, ws, candidate, config.text()?, preview.plan.selected_sources, preview.plan.revisions, preview.policy)?
+    if std.json.encode(newer.plan) != std.json.encode(preview.plan) || newer.change != preview.change { fail stale() }
+    retain_candidate(p.root, repo, candidate)?
+}
+
+pub fn apply_plan(q: Request, p: Project, ws: Workspace, repo: str, preview: Preview)
+    -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if needs_preparation(preview.plan.tasks) { fail blocked_task() }
+    q.check_review(preview.plan.plan_id)?
+    if (q.command == "add" || q.command == "adopt") && !q.has("--review") && preview.plan.requires_output_review() {
+        fail task_review_needed()
+    }
+    if !preview.plan.changed {
+        return Reply { text: "Already up to date.", data: "{\"changed\":false,\"planId\":${quote(preview.plan.plan_id)},\"after\":${quote(p.head)}}" }
+    }
+    if !preview.plan.conflicts.is_empty() && !q.has("--allow-conflicts") { return preview.reply() }
+    if !q.has("--plan") {
+        for revision in preview.plan.revisions {
+            if revision.review { fail problem(5, "REVISION_REVIEW", "The renderer, tag, history or version requires review. Save and inspect a new plan before applying.") }
+        }
+        let summary = preview.plan.summary(preview.effects)
+        for note in rule_warnings(preview.plan.sources) { summary.push("\n  warning  ${note.message}") }
+        confirm(q, summary)?
+    }
+    let .Some(guard) = std.sys.Fs.try_lock_path("${ws.common}/afterborn.writer")? else { fail busy() }
+    defer guard.release()
+    preflight(p, ws)?
+    check_prune(p, preview.policy)?
+    check_collisions(p, preview.files)?
+    check_identity(p.root)?
+    retain_review(p, ws, repo, preview)?
+    start_update(p, ws, repo, preview) catch {
+        err => {
+            if optional_stat(ws.journal())?.is_some() { fail recover_needed() }
+            fail err
+        },
+    }
+}
+
+priv fn approved_continue(p: Project, ws: Workspace, op: Pending) -> GitResult needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let tree = op.result_tree.clone()
+    let temp = std.r#test.TempDir.with_prefix("afterborn-approved-")?
+    defer temp.close()?
+    let env = repo_env(p.root)
+    env.push("GIT_INDEX_FILE=${temp.path()}/index")
+    let start = invoke_git(p.root, ["read-tree", tree.clone()], env.clone())?
+    if start.status != 0 || git(p.root, ["write-tree"])? != tree { fail approval_required() }
+    op.persist(ws)?
+    invoke_git(p.root, ["-c", "user.useConfigOnly=true", "cherry-pick", "--continue"], move env)?
+}

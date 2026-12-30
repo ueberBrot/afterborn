@@ -1,0 +1,287 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct Question {
+    key: str,
+    kind: str,
+    description: str,
+    required: bool,
+    secret: bool,
+    when: str,
+    pattern: str,
+    @std.Json(omit_empty) minimum: Option<f64> = .None,
+    @std.Json(omit_empty) maximum: Option<f64> = .None,
+    @std.Json(omit_empty) initial: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) choices: Vec<std.json.Value> = [],
+    @std.Json(omit_empty) labels: Vec<str> = [],
+}
+
+pub fn flag(value: toml.Value, name: str, fallback: bool) -> bool fails { Fault } {
+    if value.get(name).is_none() { return fallback }
+    let .Some(item) = value.get_bool(name) else { fail invalid_template() }
+    item
+}
+
+priv fn number_bound(value: toml.Value, name: str) -> Option<f64> fails { Fault } {
+    let .Some(item) = value.get(name) else { return .None }
+    let .Some(n) = as_value(item)?.as_f64() else { fail invalid_template() }
+    if n < -9007199254740991.0 || n > 9007199254740991.0 { fail invalid_template() }
+    .Some(n)
+}
+
+pub fn question_set(doc: toml.Value) -> Vec<Question> fails { Fault } {
+    let .Some(all) = doc.get("questions") else { return [] }
+    let .Table { entries } = all else { fail invalid_template() }
+    if entries.len() > 256 { fail expansion_limit() }
+    let questions: Vec<Question> = []
+    for entry in entries {
+        if !good_id(entry.key) { fail invalid_template() }
+        let row = entry.value.clone()
+        allow_keys(row, "type description required secret when pattern min max default choices")?
+        let kind = field(row, "type", "string")?
+        if !"string boolean integer number choice multi-choice list object".split(" ").contains(kind) { fail invalid_template() }
+        let question = Question {
+            key: entry.key.clone(), kind: move kind, description: field(row, "description", "")?,
+            required: flag(row, "required", true)?, secret: flag(row, "secret", false)?,
+            when: field(row, "when", "")?, pattern: field(row, "pattern", "")?,
+            minimum: number_bound(row, "min")?, maximum: number_bound(row, "max")?,
+        }
+        if question.minimum is .Some(minimum) && question.maximum is .Some(maximum) && minimum > maximum { fail invalid_template() }
+        if row.get("default") is .Some(value) {
+            if question.secret { fail problem(5, "SECRET_DEFAULT", "Secrets must never be stored as defaults.") }
+            let initial = as_value(value)?
+            if !portable_input(initial) { fail invalid_template() }
+            question.initial = .Some(move initial)
+        }
+        if !question.pattern.is_empty() {
+            if question.kind != "string" || question.pattern.len() > 512 { fail invalid_template() }
+            let _ = regex.Matcher.compile(question.pattern, regex.CompileOptions {}) catch { _ => fail invalid_template() }
+        }
+        if row.get("choices") is .Some(options) {
+            let .Array { items } = options else { fail invalid_template() }
+            if items.len() > 256 { fail expansion_limit() }
+            for option in items {
+                let value = as_value(option)?
+                let label = value.as_str() ?? value.encode()
+                if value.is_object() {
+                    allow_keys(option, "label value")?
+                    label = field(option, "label", "")?
+                    let .Some(item) = option.get("value") else { fail invalid_template() }
+                    value = as_value(item)?
+                }
+                if value.is_array() || value.is_object() || value.is_null() { fail invalid_template() }
+                if !portable_input(value) { fail invalid_template() }
+                if label.is_empty() { label = value.as_str() ?? value.encode() }
+                if label.is_empty() || question.labels.contains(label) || question.choices.contains(value) { fail invalid_template() }
+                question.choices.push(move value)
+                question.labels.push(move label)
+            }
+        }
+        if (question.kind == "choice" || question.kind == "multi-choice") == question.choices.is_empty() { fail invalid_template() }
+        questions.push(move question)
+    }
+    ordered_questions(questions)?
+}
+
+priv fn question_references(q: Question) -> Vec<str> fails { Fault } {
+    let names: Vec<str> = []
+    if !q.when.is_empty() {
+        let expr = if q.when.starts_with("!") { q.when[1..q.when.len()].clone().trim() } else { q.when.trim() }
+        names.push(expr.split(" ")[0].clone().split(".")[0].clone())
+    }
+    if q.initial is .Some(initial) && initial.as_str() is .Some(text) {
+        for token in tokens(text)? {
+            if token.kind == "value" {
+                names.push(token.body.split("|")[0].clone().trim().split(".")[0].clone())
+            } else if token.kind != "text" { fail invalid_template() }
+        }
+    }
+    names
+}
+
+priv fn ordered_questions(questions: Vec<Question>) -> Vec<Question> fails { Fault } {
+    let pending: Set<str> = Set.new()
+    let references: Map<str, Vec<str>> = Map.new()
+    for q in questions {
+        let _ = pending.insert(q.key.clone())
+        references.insert(q.key.clone(), question_references(q)?)
+    }
+    let ordered: Vec<Question> = []
+    while ordered.len() < questions.len() {
+        let before = ordered.len()
+        let stalled = ""
+        for q in questions {
+            if !pending.contains(q.key) { continue }
+            let ready = true
+            for key in references.lookup(q.key) ?? [] {
+                if !references.contains(key) { fail input_error("Unknown reference ${quote(key)} for ${q.key}.") }
+                if pending.contains(key) { ready = false; stalled = "${q.key} depends on $key"; break }
+            }
+            if !ready { continue }
+            ordered.push(q.clone())
+            let _ = pending.remove(q.key)
+        }
+        if ordered.len() == before { fail problem(2, "ANSWER_CYCLE", "A question dependency cycle includes $stalled.") }
+    }
+    ordered
+}
+
+pub fn Question.accepts(q: Question, input: std.json.Value) -> bool fails { Fault } {
+    let ok = match q.kind {
+        "string" => input.is_str(),
+        "boolean" => input.is_bool(),
+        "integer" => input.as_i64().is_some(),
+        "number" => input.as_f64().is_some(),
+        "list" | "multi-choice" => input.is_array() && input.len() <= 256,
+        "object" => input.is_object() && input.len() <= 256,
+        "choice" => q.choices.contains(input),
+        _ => false,
+    }
+    if !ok || !portable_input(input) || input.encode().len() > 65_536 { return false }
+    if q.kind == "multi-choice" {
+        let seen: Set<str> = Set.new()
+        for i in 0..input.len() {
+            let item = input.at(i) catch { _ => fail invalid_template() }
+            if !q.choices.contains(item) || !seen.insert(item.encode()) { return false }
+        }
+    }
+    if input.as_str() is .Some(value) {
+        if q.required && value.is_empty() { return false }
+        if !q.pattern.is_empty() {
+            let re = regex.Matcher.compile(q.pattern, regex.CompileOptions {}) catch { _ => fail invalid_template() }
+            if !re.matches(value) { return false }
+        }
+    }
+    if q.minimum.is_some() || q.maximum.is_some() {
+        let measure = if input.is_number() { input.clone() }
+            else if input.as_str() is .Some(text) { std.json.Value.from_u64(std.text.char_count(text)) }
+            else if input.is_array() || input.is_object() { std.json.Value.from_u64(input.len()) }
+            else { fail invalid_template() }
+        let .Some(n) = measure.as_f64() else { return false }
+        if q.minimum is .Some(bound) && n < bound { return false }
+        if q.maximum is .Some(bound) && n > bound { return false }
+    }
+    true
+}
+
+priv fn Question.default_value(q: Question, ctx: Context, mut budget: Budget) -> Option<std.json.Value> fails { Fault } {
+    let .Some(initial) = q.initial else { return .None }
+    if initial.as_str() is .Some(text) && text.contains("{{") {
+        let expanded = expand_text(text, ctx, mut budget)?
+        if q.kind == "string" || q.kind == "choice" { return .Some(.Str { value: move expanded }) }
+        return .Some(parse_data(expanded))
+    }
+    .Some(initial.clone())
+}
+
+
+pub struct Resolved { context: Context, answers: Vec<Answer> }
+
+priv fn prompt(source: str, q: Question, prior: Option<std.json.Value>) -> Option<std.json.Value>
+    needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let hint = if prior.is_some() { " (Enter keeps the current value)" } else { "" }
+    let labels = if q.labels.is_empty() { "" } else { " ${std.json.encode(q.labels)}" }
+    if q.kind == "multi-choice" {
+        std.sys.Stdio.eprintln("Select one label or enter a JSON array of labels or values.")
+    }
+    let description = if q.description.is_empty() { "" } else { " ${quote(q.description)}" }
+    std.sys.Stdio.eprintln("$source.${q.key} [${q.kind}]$description$labels$hint")
+    let input = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut input)? == 0 { fail problem(130, "CANCELLED", "Input ended before all answers were collected.") }
+    let text = input.to_str() catch { _ => fail input_error("Expected a UTF-8 answer.") }
+    if text.trim().is_empty() { return prior.clone() }
+    if q.kind == "string" { return .Some(.Str { value: text.trim() }) }
+    .Some(q.selection(text.trim())?)
+}
+
+pub fn resolve_answers(source: Source, questions: Vec<Question>, previous: Vec<Answer>, inputs: Overrides, mut budget: Budget)
+    -> Resolved needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let data = scoped_answers(inputs.data, source.id)
+    let file = scoped_answers(inputs.file, source.id)
+    let keys: Set<str> = Set.new()
+    for q in questions { let _ = keys.insert(q.key.clone()) }
+    for values in [data.clone(), file.clone(), source.answers.clone()] {
+        for pair in values {
+            if !keys.contains(pair.key) { fail input_error("Unknown question ${source.id}.${quote(pair.key)}.") }
+        }
+    }
+    let context = Context { python_literals: imported_renderer(source.renderer) }
+    let answers: Vec<Answer> = []
+    for q in questions {
+        let name = "${source.id}.${q.key}"
+        let supplied = lookup_answer(data, q.key)
+        if supplied.is_none() { supplied = lookup_answer(file, q.key) }
+        if supplied.is_none() { supplied = lookup_answer(source.answers, q.key) }
+        if q.secret || !q.when.is_empty() && !context.condition(q.when)? {
+            if supplied.is_some() { fail problem(5, "HIDDEN_ANSWER", "$name is secret or disabled. It cannot appear in project data.") }
+            let _ = context.hidden.insert(q.key.clone())
+            continue
+        }
+        let candidate = supplied.clone()
+        if candidate.is_none() { candidate = lookup_answer(previous, q.key) }
+        if candidate.is_none() { candidate = q.default_value(context, mut budget)? }
+        if inputs.interactive && supplied.is_none() {
+            if inputs.ask || candidate.is_none() && q.required {
+                candidate = prompt(source.id, q, candidate)?
+            } else if candidate is .Some(item) && !q.accepts(item)? {
+                candidate = prompt(source.id, q, .None)?
+            }
+        }
+        let .Some(value) = candidate else {
+            if q.required { fail problem(2, "MISSING_ANSWER", "$name is required. Supply --data $name=value or --data-file FILE.") }
+            let _ = context.hidden.insert(q.key.clone())
+            continue
+        }
+        if context.python_literals && q.kind == "list" && !imported_strings(value, false) {
+            fail input_error("Invalid $name. Supply an array of strings.")
+        }
+        if !q.accepts(value)? { fail input_error("Invalid $name. Provide a ${q.kind} that satisfies its constraints.") }
+        context.values.insert(q.key.clone(), value.clone())
+        answers.push(Answer { key: q.key.clone(), value: value.clone() })
+    }
+    Resolved { context: move context, answers: move answers }
+}
+
+priv fn Question.choice_value(q: Question, item: std.json.Value) -> std.json.Value fails { Fault } {
+    if item.as_str() is .Some(label) {
+        for i in 0..q.labels.len() { if q.labels[i] == label { return q.choices[i].clone() } }
+    }
+    if q.choices.contains(item) { return item.clone() }
+    fail input_error("Choose a displayed label or its typed value for ${q.key}.")
+}
+
+priv fn Question.selection(q: Question, text: str) -> std.json.Value fails { Fault } {
+    let value = if q.labels.contains(text) { std.json.Value.Str { value: text.clone() } } else { parse_data(text) }
+    if q.kind == "choice" { return q.choice_value(value)? }
+    if q.kind != "multi-choice" { return value }
+    let result: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { result.push(q.choice_value(items[i])?) }
+    } else { result.push(q.choice_value(value)?) }
+    std.json.Value.parse(std.json.encode(result)) catch { _ => fail invalid_template() }
+}
+
+test "interactive selections accept a label or a JSON list of labels and typed values" {
+    let doc = toml.parse("[questions.x]\ntype='multi-choice'\nchoices=[{value=1,label='One'},{value='second'}]")?
+    let cases = question_set(doc)?
+    assert cases[0].labels[1] == "second"
+    assert cases[0].selection("One")?.encode() == "[1]"
+    assert cases[0].selection("[\"One\",\"second\"]")?.encode() == "[1,\"second\"]"
+}
+
+test "a displayed label wins over the string and numeric value of other choices" {
+    let doc = toml.parse("[questions.x]\ntype='choice'\nchoices=[{value='B',label='A'},{value='C',label='B'},{value=4,label='2'}]")?
+    let cases = question_set(doc)?
+    assert cases[0].selection("B")?.as_str() == .Some("C")
+    assert cases[0].selection("2")?.as_i64() == .Some(4)
+}
+
+test "a question without a description shows the key and type" {
+    provide { std.sys.Stdio.Capture } {
+        let questions = question_set(toml.parse("[questions.name]\ntype='string'")?)?
+        std.sys.Stdio.Capture.feed_text("River\n")
+        let .Some(answer) = prompt("app", questions[0], .None)? else { assert false; return }
+        assert answer.as_str() == .Some("River")
+        assert std.sys.Stdio.Capture.stderr_text()? == "app.name [string]\n"
+    }
+}

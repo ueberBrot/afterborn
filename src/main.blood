@@ -1,0 +1,141 @@
+namespace afterborn
+
+pub const VERSION: str = "0.0.0"
+
+pub struct Fault { status: u8, code: str, message: str }
+
+pub fn problem(status: u8, code: str, message: str) -> Fault {
+    Fault { status, code: code.clone(), message: message.clone() }
+}
+
+@derive(std.Json)
+pub struct Warning { code: str, severity: str = "warning", message: str }
+
+pub struct Reply {
+    warnings: Vec<Warning> = [],
+    status: u8 = 0,
+    state: str = "ok",
+    text: str,
+    data: str,
+    code: str = "",
+    offline: bool = false,
+    preview_guide: str = "",
+}
+
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+pub fn Reply.line(r: Reply, command: str) -> str {
+    let diagnostics = if r.state == "error" { "[${std.json.encode(diagnostic(r, command))}]" } else { std.json.encode(r.warnings) }
+    "{\"schemaVersion\":1,\"command\":${quote(command)},\"status\":${quote(r.state)},\"exitCode\":${r.status},\"offline\":${r.offline},\"diagnostics\":$diagnostics,\"nextActions\":${std.json.encode(r.next_actions(command))},\"result\":${r.data}}"
+}
+
+pub fn failure(f: Fault) -> Reply {
+    let text = if f.code == "UNSUPPORTED_TEMPLATE" { "The built-in renderer cannot reproduce ${quote(f.message)}." } else { f.message.clone() }
+    Reply { status: f.status, code: f.code.clone(), state: "error", text: move text, data: "null" }
+}
+
+pub fn report(args: Vec<str>) -> u8 needs { std.sys.Host, Publish, SecureHttp, std.os.Libc, std.tasks.Tasks } {
+    let command = "unknown"
+    let quiet = false
+    let mode = "auto"
+    let structured = false
+    let offline = false
+    let color_arg = false
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--json" || arg == "--agent" { structured = true }
+        if arg == "--offline" || arg == "--frozen" { offline = true }
+        if arg == "--no-color" || arg == "--color=never" || color_arg && arg == "never" { mode = "never" }
+        if (arg == "--color=always" || color_arg && arg == "always") && mode != "never" { mode = "always" }
+        color_arg = arg == "--color"
+    }
+    let response = try {
+        let request = Request { command: "" }
+        parse_request(args, mut request) catch {
+            err => {
+                for row in command_catalog() {
+                    if request.command == row.name { command = row.name.clone(); break }
+                }
+                fail err
+            },
+        }
+        quiet = request.has("--quiet")
+        structured = request.json()
+        if request.has("--no-color") { mode = "never" } else if request.has("--color") { mode = request.value("--color") }
+        command = request.command.clone()
+        offline = request.offline()
+        if command == "mcp" {
+            if structured || quiet || request.has("--color") {
+                fail usage("MCP reserves standard output for protocol messages. Start it without display flags.")
+            }
+            let host = mcp_host(request)?
+            serve_mcp(host)?
+            return 0
+        }
+        dispatch(request)?
+    } catch {
+        std.sys.IoError { .. } => failure(problem(1, "IO_ERROR", "Check access to the project and its temporary files.")),
+        err => failure(err),
+    }
+    response.offline = offline
+    let display: Display = if structured { .Json } else if quiet { .Quiet } else { .Human }
+    response.emit(command, display, mode)
+}
+
+@derive(Copy)
+pub enum Display { Human, Quiet, Json }
+
+pub fn Reply.emit(move response: Reply, command: str, display: Display, mode: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    if !response.warnings.is_empty() {
+        for warning in response.warnings { response.text.push("\n  warning  ${warning.message}") }
+    }
+    let output = if display is .Json {
+        response.line(command)
+    } else if response.status != 0 {
+        if response.state == "error" { response.text = human_error(response, command) }
+        terminal_text(response, color_enabled(mode, 2))
+    } else if display is .Quiet { return 0 }
+    else { terminal_text(response, color_enabled(mode, 1)) }
+    let delivered = if response.status != 0 && !(display is .Json) {
+        try std.sys.Stdio.write_err_bytes_no_sigpipe("$output\n")
+    } else { try std.sys.Stdio.write_out_no_sigpipe("$output\n") }
+    match delivered {
+        .Err(err) if !(err.kind is .BrokenPipe) => 1,
+        _ => response.status,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == RESOLVE && std.sys.Env.var_non_empty("AFTERBORN_LOOKUP") is .Some(host) {
+        return resolver(host)
+    }
+    provide { Publish, SecureHttp, std.os.Libc, std.tasks.PoolTasks } { report(args) }
+}
+
+priv fn dispatch(q: Request) -> Reply needs { std.sys.Host, Publish, SecureHttp, std.os.Libc } fails { Fault, std.sys.IoError } {
+    match q.command {
+        "version" => Reply { text: "afterborn $VERSION", data: "{\"version\":${quote(VERSION)}}" },
+        "help" => help(q)?,
+        "guide" => guide(q)?,
+        "doctor" => doctor()?,
+        "registry" => registry_command(q)?,
+        "search" => search_command(q)?,
+        "cache" => cache_command(q)?,
+        "init" => install(q)?,
+        "task" => task_command(q)?,
+        "template" => template_command(q)?,
+        "adopt" => adopt(q)?,
+        "add" | "remove" => edit_layers(q)?,
+        "status" => {
+            let p = open_project(true)?
+            let ws = workspace(p)?
+            if p.accepted.is_empty() && optional_stat(ws.journal())?.is_none() { fail no_project_base() }
+            operation_reply(p, ws)?
+        }
+        "update" if q.has("--continue") || q.has("--abort") => recover(q)?,
+        "plan" | "propose" | "diff" | "outdated" | "update" | "export" => proposal_command(q)?,
+        "list" | "explain" | "check" => describe(open_project()?, q)?,
+        _ => fail problem(2, "USAGE", "Unknown command. Run afterborn --help."),
+    }
+}

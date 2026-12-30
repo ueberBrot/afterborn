@@ -1,0 +1,27 @@
+{
+  "name": "@ueberbrot/afterborn-linux-arm64",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Native Afterborn for Linux on ARM64.",
+  "homepage": "https://github.com/ueberBrot/afterborn#readme",
+  "license": "ISC",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ueberBrot/afterborn.git",
+    "directory": "packages/afterborn-linux-arm64"
+  },
+  "files": [
+    "afterborn",
+    "LICENSE",
+    "licenses"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ]
+}

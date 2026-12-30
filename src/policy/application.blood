@@ -1,0 +1,208 @@
+namespace afterborn
+
+pub struct Effective {
+    old: Vec<Record> = [],
+    new: Vec<Record> = [],
+    protected_paths: Set<str> = Set.new(),
+    resolved_paths: Set<str> = Set.new(),
+}
+
+pub fn same_entry(first: Option<Record>, second: Option<Record>) -> bool {
+    let .Some(a) = first else { return second.is_none() }
+    let .Some(b) = second else { return false }
+    a.blob == b.blob && a.mode == b.mode
+}
+
+priv fn owned_value(store: str, entry: Option<Record>) -> Option<str> needs { std.sys.Host } fails { Fault } {
+    let .Some(file) = entry else { return .None }
+    if file.mode == "120000" { fail invalid_policy() }
+    .Some(owned_text(store, file.blob)?)
+}
+
+priv struct Change {
+    path: str,
+    strategy: str,
+    prior: Option<Record>,
+    current: Option<Record>,
+    next: Option<Record>,
+    choice: str,
+}
+
+priv fn plan_structured(store: str, change: Change, rules: Vec<Ownership>, mut introduced: Vec<str>) -> Option<Record>
+    needs { std.sys.Host } fails { Fault } {
+    let .Some(file) = change.current else {
+        if change.prior.is_some() && change.next.is_some() && change.choice.is_empty() {
+            fail decision_required(change.path, "the file was deleted locally")
+        }
+        if change.choice == "local" { return .None }
+        if change.strategy == "append-unique" && change.next is .Some(created) {
+            let appended = append_entries("", "", owned_text(store, created.blob)?, [])?
+            introduced = appended.introduced.clone()
+            let result = created.clone()
+            result.blob = blob_id(store, appended.text)?
+            return .Some(move result)
+        }
+        return change.next.clone()
+    }
+    if file.mode != "100644" && file.mode != "100755" { fail bad_structure() }
+    let before = owned_value(store, change.prior)?
+    let local = owned_text(store, file.blob)?
+    let incoming = owned_value(store, change.next)?
+    let result = file.clone()
+    let baseline = ""
+    let wanted = ""
+    if before is .Some(text) { baseline = text.clone() }
+    if incoming is .Some(text) { wanted = text.clone() }
+    let edited = match change.strategy {
+        "deep-merge" => merge_keys(before, local, incoming, rules, change.choice)?,
+        "managed-block" => merge_blocks(baseline, local, wanted, rules, change.choice)?,
+        "append-unique" => {
+            let prior: Vec<str> = []
+            if change.prior is .Some(record) { prior = record.introduced.clone() }
+            let appended = append_entries(baseline, local, wanted, prior)?
+            introduced = appended.introduced.clone()
+            appended.text.clone()
+        }
+        _ => fail invalid_policy(),
+    }
+    if change.prior is .Some(old) && change.next is .Some(new) && file.mode == old.mode { result.mode = new.mode.clone() }
+    if edited == local && result.mode == file.mode { return change.current.clone() }
+    if change.next.is_none() && edited.is_empty() { return .None }
+    result.blob = blob_id(store, edited)?
+    .Some(move result)
+}
+
+priv fn first_seed(project: Project, change: Change) -> bool needs { std.sys.Host } fails { Fault } {
+    if change.current.is_some() || change.next.is_none() || project.lock.seeded.contains(change.path) { return false }
+    if change.prior.is_none() { return true }
+    let history = git(project.root, ["--literal-pathspecs", "rev-list", "-1", "--first-parent", project.head.clone(), "--", change.path.clone()])?
+    if !history.is_empty() { return false }
+    if git(project.root, ["rev-parse", "--is-shallow-repository"])? == "true" {
+        fail problem(5, "HISTORY_REQUIRED", "Cannot tell whether ${quote(change.path)} was previously supplied. Fetch the full project history with git fetch --unshallow and try again.")
+    }
+    true
+}
+
+priv fn intended(store: str, project: Project, change: Change, rules: Vec<Ownership>, mut introduced: Vec<str>) -> Option<Record>
+    needs { std.sys.Host } fails { Fault } {
+    let strategy = change.strategy.clone()
+    let path = change.path.clone()
+    if strategy == "preserve" || strategy == "create-only" && !first_seed(project, change)? {
+        return change.current.clone()
+    }
+    if change.choice == "local" && !structured(strategy) { return change.current.clone() }
+    if strategy == "manual" && change.choice.is_empty() { fail decision_required(path, "this path requires a manual decision") }
+    if strategy == "replace" && !same_entry(change.current, change.prior) && !same_entry(change.current, change.next) &&
+        change.choice != "upstream" { fail decision_required(path, "replacing the file would discard local changes") }
+    if structured(strategy) { return plan_structured(store, change, rules, mut introduced)? }
+    change.next.clone()
+}
+
+pub fn init_policy(lock: Lock, decisions: Vec<Decision>) -> Set<str> fails { Fault } {
+    let omit: Set<str> = Set.new()
+    let used: u64 = 0
+    for entry in lock.files {
+        if entry.strategy != "manual" { continue }
+        let choice = ""
+        for item in decisions {
+            if item.path == entry.path { choice = item.choice.clone(); used += 1 }
+        }
+        if choice.is_empty() {
+            fail problem(5, "DECISION_REQUIRED", "Use init --keep-local PATH to omit ${quote(entry.path)} or --take-upstream PATH to include it.")
+        }
+        if choice == "local" { let _ = omit.insert(entry.path.clone()) }
+    }
+    if used != decisions.len() { fail usage("Supply an exact path with a manual policy for each initial decision.") }
+    omit
+}
+
+
+pub fn application(store: str, project: Project, mut target: Lock, policy: Application) -> Effective
+    needs { std.sys.Host } fails { Fault } {
+    let result = Effective {}
+    if project.accepted.is_empty() { return result }
+    let skip: Set<str> = Set.new()
+    for row in policy.preserve {
+        let _ = skip.insert(row.path.clone())
+        let _ = result.protected_paths.insert(row.path.clone())
+    }
+    let special: Set<str> = Set.new()
+    for rule in project.lock.owners { let _ = special.insert(rule.path.clone()) }
+    for rule in target.owners { let _ = special.insert(rule.path.clone()) }
+    let picked: Map<str, str> = Map.new()
+    for item in policy.decisions { picked.insert(item.path.clone(), item.choice.clone()) }
+    let old: Map<str, Record> = Map.new()
+    let indices: Map<str, u64> = Map.new()
+    for file in project.lock.files {
+        if skip.contains(file.path) { continue }
+        if special.contains(file.path) { old.insert(file.path.clone(), file.clone()) }
+        else { result.old.push(file.clone()) }
+    }
+    for i in 0..target.files.len() {
+        let file = target.files[i].clone()
+        if skip.contains(file.path) {
+            if file.strategy == "append-unique" {
+                for prior in project.lock.files {
+                    if prior.path == file.path { target.files[i].introduced = prior.introduced.clone(); break }
+                }
+            }
+            continue
+        }
+        if special.contains(file.path) { indices.insert(file.path.clone(), i) }
+        else { result.new.push(move file) }
+    }
+    if !special.is_empty() {
+        let current: Map<str, Record> = Map.new()
+        for entry in tree_records(store, project.head)? {
+            if special.contains(entry.path) { current.insert(entry.path.clone(), entry.clone()) }
+        }
+        let names = special.items_view().to_vec()
+        names.sort()
+        for path in names {
+            if skip.contains(path) { continue }
+            let prior = old.lookup(path)
+            let next: Option<Record> = .None
+            let strategy = "three-way"
+            if prior is .Some(a) { strategy = a.strategy.clone() }
+            if indices.lookup(path) is .Some(index) {
+                strategy = target.files[index].strategy.clone()
+                next = .Some(target.files[index].clone())
+            }
+            if prior.is_none() && next.is_none() {
+                let _ = result.protected_paths.insert(path.clone())
+                continue
+            }
+            if strategy == "three-way" {
+                if prior is .Some(a) { result.old.push(a.clone()) }
+                if next is .Some(b) { result.new.push(b.clone()) }
+                continue
+            }
+            let choice = picked.remove(path) ?? ""
+            let local = current.lookup(path)
+            let deleted_locally = local.is_none() && prior.is_some() && next.is_some()
+            if !choice.is_empty() && (strategy == "preserve" || strategy == "create-only" || strategy == "append-unique" && !deleted_locally ||
+                same_entry(prior, next)) { fail usage("Choose a path with a proposed manual, replacement or structured change.") }
+            if same_entry(prior, next) && strategy != "create-only" {
+                let _ = result.protected_paths.insert(path.clone())
+                if indices.lookup(path) is .Some(index) && prior is .Some(a) { target.files[index].introduced = a.introduced.clone() }
+                continue
+            }
+            let change = Change { path: path.clone(), strategy: strategy.clone(), prior: prior.clone(),
+                current: local.clone(), next: next.clone(), choice: move choice }
+            let introduced: Vec<str> = []
+            let rules = owners_for(target.owners, path)
+            if rules.is_empty() { rules = owners_for(project.lock.owners, path) }
+            let intended_file = intended(store, project, change, rules, mut introduced)?
+            if indices.lookup(path) is .Some(index) { target.files[index].introduced = move introduced }
+            if same_entry(local, intended_file) {
+                let _ = result.protected_paths.insert(path.clone())
+                continue
+            }
+            let _ = result.resolved_paths.insert(path.clone())
+            if local is .Some(a) { result.old.push(a.clone()) }
+            if intended_file is .Some(b) { result.new.push(b.clone()) }
+        }
+    }
+    if !picked.is_empty() { fail usage("Each decision must name an exact path managed by a reviewed policy.") }
+    result
+}

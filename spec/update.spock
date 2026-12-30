@@ -1,0 +1,105 @@
+const ADVANCE_ON_CONFLICT: Bool;
+
+struct State {
+    commits: Nat,
+    accepted: Nat,
+    pending: Bool,
+    unmerged: Bool,
+    dirty: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { commits: 1, accepted: 1, pending: false, unmerged: false, dirty: false, }
+    }
+
+    action preview(self) -> State {
+        require !self.pending;
+        self
+    }
+
+    action clean_update(self) -> State {
+        require !self.pending && self.commits < 3;
+        Self {
+            ..self,
+            commits: self.commits + 1,
+            accepted: self.accepted + 1,
+        }
+    }
+
+    action conflict(self) -> State {
+        require !self.pending && self.commits == 1;
+        State {
+            commits: self.commits,
+            accepted: if ADVANCE_ON_CONFLICT { self.accepted + 1 } else { self.accepted },
+            pending: true,
+            unmerged: true,
+            dirty: true,
+        }
+    }
+
+    action stage_resolution(self) -> State {
+        require self.unmerged;
+        Self {
+            ..self,
+            unmerged: false,
+        }
+    }
+
+    action finish(self) -> State {
+        require self.pending && !self.unmerged;
+        State {
+            commits: self.commits + 1,
+            accepted: self.accepted + 1,
+            pending: false,
+            unmerged: false,
+            dirty: false,
+        }
+    }
+
+    action abort(self) -> State {
+        require self.unmerged;
+        State {
+            commits: self.commits,
+            accepted: self.accepted,
+            pending: false,
+            unmerged: false,
+            dirty: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.preview(),
+            self.clean_update(),
+            self.conflict(),
+            self.stage_resolution(),
+            self.finish(),
+            self.abort(),
+        }
+    }
+
+    fn acceptance_matches_commits(self) -> Bool {
+        self.accepted == self.commits && (self.pending ==> self.commits == 1)
+    }
+
+    fn only_pending_updates_are_dirty(self) -> Bool {
+        self.dirty == self.pending && (self.unmerged ==> self.pending)
+    }
+}
+
+model update {
+    const ADVANCE_ON_CONFLICT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::acceptance_matches_commits,
+        State::only_pending_updates_are_dirty,
+    ];
+}
+
+model premature_acceptance {
+    ..update;
+    const ADVANCE_ON_CONFLICT = true;
+    expect = invariant(State::acceptance_matches_commits);
+}

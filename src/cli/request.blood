@@ -1,0 +1,203 @@
+namespace afterborn
+
+pub const GLOBAL_FLAGS: str = "--json --agent --quiet --non-interactive --color --no-color"
+
+pub struct Request {
+    command: str,
+    words: Vec<str> = [],
+    flags: Vec<str> = [],
+    values: Map<str, Vec<str>> = Map.new(),
+}
+
+pub fn Request.has(q: Request, flag: str) -> bool { q.flags.contains(flag) || q.values.contains(flag) }
+pub fn Request.all(q: Request, flag: str) -> Vec<str> { q.values.lookup(flag) ?? [] }
+pub fn Request.value(q: Request, flag: str) -> str { q.all(flag).get_cloned(0) ?? "" }
+pub fn Request.word(q: Request, index: u64) -> str { q.words.get_cloned(index) ?? "" }
+pub fn Request.json(q: Request) -> bool { q.has("--json") || q.has("--agent") }
+pub fn Request.batch(q: Request) -> bool { q.json() || q.has("--non-interactive") }
+pub fn Request.offline(q: Request) -> bool { q.has("--offline") || q.has("--frozen") }
+
+pub fn usage(message: str) -> Fault { problem(2, "USAGE", message) }
+
+pub fn options(name: str) -> str {
+    match name {
+        "help" => "--all",
+        "registry" => "--registry --offline",
+        "search" => "--registry --offline --provider --host --project --workspace --limit --ca-file --token-stdin",
+        "cache" => "--dry-run --yes",
+        "mcp" => "--root --allow-source --allow-remote --approve-plan --allow-conflicts --approve-continue --approve-abort",
+        "init" => "--registry --review --show --keep-local --take-upstream --owners --as --subdir --dest --ref --version-range --renderer --recipe --data --data-file --defaults --ask --dry-run --yes --offline",
+        "add" => "--registry --review --keep-local --take-upstream --owners --as --depends-on --bind --adopt-existing --subdir --dest --ref --version-range --renderer --recipe --data --data-file --defaults --ask --dry-run --yes --offline",
+        "remove" => "--prune --dry-run --yes --offline",
+        "adopt" => "--registry --review --owners --metadata --base --snapshot --as --subdir --dest --ref --version-range --renderer --recipe --data --data-file --defaults --dry-run --yes --offline",
+        "task" => "--registry --approve --plan --source --output --dry-run --offline --as --subdir --dest --ref --version-range --renderer --recipe --data --data-file --defaults --base --snapshot --depends-on --bind --owners --keep-local --take-upstream --adopt-existing",
+        "template" => "--registry --subdir --ref --version-range --renderer --recipe --offline",
+        "check" => "--frozen --offline",
+        "export" => "--plan --output --offline",
+        "update" => "--source --all --plan --review --yes --dry-run --allow-conflicts --offline --continue --abort --data --data-file --defaults --ask",
+        "propose" => "--source --all --save --plan --review --dry-run --yes --offline",
+        "plan" => "--keep-local --take-upstream --source --save --all --offline --data --data-file --defaults --ask",
+        "diff" => "--source --upstream --plan --offline --data --data-file --defaults --ask",
+        "outdated" => "--source --fail-on-update --offline",
+        _ => "",
+    }
+}
+
+pub fn option_value(flag: str) -> str {
+    match flag {
+        "--registry" | "--ca-file" => "FILE",
+        "--provider" | "--workspace" | "--project" => "NAME",
+        "--host" => "HTTPS_URL",
+        "--limit" => "COUNT",
+        "--approve" | "--review" => "ID",
+        "--approve-continue" | "--approve-abort" => "OPERATION",
+        "--root" | "--allow-source" => "DIR",
+        "--output" | "--metadata" | "--owners" | "--approve-plan" | "--save" | "--plan" | "--data-file" | "--recipe" => "FILE",
+        "--data" => "KEY=VALUE",
+        "--source" | "--as" | "--depends-on" => "ID",
+        "--bind" => "KEY=SOURCE.ANSWER",
+        "--keep-local" | "--take-upstream" | "--adopt-existing" => "PATH",
+        "--snapshot" | "--subdir" | "--dest" | "--show" => "PATH",
+        "--ref" | "--base" => "REF",
+        "--version-range" => "RANGE",
+        "--renderer" => "RENDERER",
+        "--color" => "auto|always|never",
+        _ => "",
+    }
+}
+
+pub fn repeating(flag: str, command: str) -> bool {
+    if flag == "--source" { return command != "task" }
+    "--data --depends-on --bind --adopt-existing --allow-source --take-upstream --keep-local".split(" ").contains(flag)
+}
+
+pub fn validate_request(q: Request) fails { Fault } {
+    let allowed = "$GLOBAL_FLAGS ${options(q.command)}".split(" ")
+    for flag in q.flags {
+        if !allowed.contains(flag) {
+            fail usage("This command does not accept that option. Run afterborn --help.")
+        }
+    }
+    for key in q.values.keys_view() {
+        if !allowed.contains(key) { fail usage("Unexpected option. Run afterborn --help.") }
+    }
+    if q.has("--color") && (q.has("--no-color") || !"auto always never".split(" ").contains(q.value("--color"))) {
+        fail usage("Set --color to auto, always or never, or use --no-color.")
+    }
+    if q.has("--show") && !q.has("--dry-run") { fail usage("Use --show PATH with init --dry-run to inspect one generated text file.") }
+    if q.command == "task" && q.all("--source").len() > 1 { fail usage("Select one source ID for this task.") }
+    if q.has("--ref") && q.has("--version-range") { fail usage("Choose a ref or a version range.") }
+    if q.has("--continue") && q.has("--review") && !git_oid(q.value("--review")) {
+        fail usage("Run afterborn update --continue and pass the full commit ID from the review request to --continue --review.")
+    }
+    if (q.command == "update" || q.command == "propose") && q.has("--review") && !q.has("--plan") && !q.has("--continue") {
+        fail usage("Specify --plan FILE together with the plan ID in --review.")
+    }
+    if q.command == "propose" && (q.has("--yes") && (!q.has("--plan") || q.has("--dry-run")) || q.has("--save") && q.has("--plan")) {
+        fail usage("Preview with propose --save FILE. Create a local branch only with propose --plan FILE --yes.")
+    }
+    if q.has("--plan") && (q.has("--source") || q.has("--all")) { fail usage("A saved plan fixes its source selection.") }
+    if q.has("--abort") || q.has("--continue") || q.has("--plan") {
+        for flag in ["--data", "--data-file", "--ask", "--defaults"] {
+            if q.has(flag) { fail usage("A saved or active operation fixes its input values.") }
+        }
+    }
+    if q.has("--abort") || q.has("--continue") {
+        for flag in ["--source", "--plan", "--yes", "--dry-run", "--all", "--allow-conflicts"] {
+            if q.has(flag) { fail usage("Continue or abort an operation without selecting new inputs.") }
+        }
+        if q.has("--abort") && q.has("--continue") { fail usage("Choose either --continue or --abort.") }
+    }
+    if !unique_selection(q.all("--source")) { fail usage("Select each source ID only once.") }
+    if q.has("--source") && q.has("--all") { fail usage("Choose --all or --source ID.") }
+    let n = q.words.len()
+    let valid = match q.command {
+        "task" => n >= 1 && "prepare restore status run acknowledge".split(" ").contains(q.word(0)),
+        "cache" => n == 1 && (q.word(0) == "info" && !q.has("--dry-run") && !q.has("--yes") ||
+            q.word(0) == "prune" && q.has("--yes") != q.has("--dry-run")),
+        "registry" => n == 1 && q.word(0) == "list",
+        "search" => n == 1,
+        "init" => n == 1 || n == 2,
+        "adopt" => if q.has("--metadata") {
+            for flag in ["--base", "--snapshot", "--recipe", "--renderer", "--data", "--data-file", "--subdir", "--dest", "--version-range"] {
+                if q.has(flag) { fail usage("Use --metadata FILE with an explicit source. The metadata fixes the historical renderer, revision and inputs.") }
+            }
+            n == 1
+        } else if q.has("--snapshot") { n == 0 && !q.has("--base") } else { n == 1 && q.has("--base") },
+        "template" => n == 2 && (q.word(0) == "test" || q.word(0) == "inspect"),
+        "add" => n == 1 && q.has("--as"),
+        "export" => n == 1 && q.has("--plan") && q.has("--output"),
+        "explain" | "remove" => n == 1,
+        "guide" => if q.word(0) == "search" { n == 2 } else { n <= 1 },
+        "help" => n <= 1,
+        "mcp" | "version" | "doctor" | "list" | "check" | "plan" | "propose" | "update" | "status" | "diff" | "outdated" => n == 0,
+        _ => fail usage("Unknown command. Run afterborn --help."),
+    }
+    if !valid { fail usage("Unexpected or missing operand. Check the example for this command.") }
+}
+
+pub fn parse(args: Vec<str>) -> Request fails { Fault } {
+    let q = Request { command: "" }
+    parse_request(args, mut q)?
+    q
+}
+
+pub fn parse_request(args: Vec<str>, mut q: Request) fails { Fault } {
+    let literal = false
+    let show_help = false
+    let help_all = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !literal && arg == "--" { literal = true; continue }
+        if !literal && (arg == "--help" || arg == "-h" || arg == "--help-all") {
+            show_help = true
+            if arg == "--help-all" { help_all = true }
+            continue
+        }
+        if !literal && (arg == "--version" || arg == "-V") && q.command.is_empty() { q.command = "version"; continue }
+        if !literal && arg.starts_with("-") {
+            if arg.starts_with("--color=") {
+                if q.has("--color") { fail usage("Duplicate command option.") }
+                q.values.insert("--color", [arg[8..arg.len()].clone()])
+                continue
+            }
+            if q.has(arg) && !repeating(arg, q.command) { fail usage("Duplicate command option.") }
+            if !option_value(arg).is_empty() {
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { fail usage("Missing option value.") }
+                let values = q.all(arg)
+                values.push(args[i].clone())
+                q.values.insert(arg.clone(), move values)
+                i += 1
+            } else { q.flags.push(arg.clone()) }
+        } else if arg.is_empty() {
+            fail usage("Empty operands are not allowed.")
+        } else if q.command.is_empty() {
+            q.command = arg.clone()
+        } else { q.words.push(arg.clone()) }
+    }
+    if q.command.is_empty() { q.command = "help" }
+    if show_help && q.command != "help" {
+        let detail = Request { command: "help", words: [q.command.clone()] }
+        for flag in GLOBAL_FLAGS.split(" ") {
+            if q.values.contains(flag) { detail.values.insert(flag.clone(), q.all(flag)) }
+            else if q.has(flag) { detail.flags.push(flag.clone()) }
+        }
+        q = move detail
+    }
+    if help_all && !q.has("--all") { q.flags.push("--all") }
+    validate_request(q)?
+}
+
+pub fn confirm(q: Request, text: str) needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    if q.has("--yes") { return }
+    if q.batch() || !std.sys.Stdio.is_tty(0) {
+        fail problem(5, "CONFIRMATION_REQUIRED", "Review with --dry-run, then pass --yes to apply.")
+    }
+    std.sys.Stdio.eprintln("$text\nApply these changes? [y/N]")
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf)?
+    let answer = std.text.ascii_lower_str((try buf.to_str()).ok() ?? "").trim()
+    if answer != "y" && answer != "yes" { fail problem(130, "CANCELLED", "No changes applied.") }
+}

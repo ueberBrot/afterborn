@@ -1,0 +1,124 @@
+namespace afterborn
+
+priv fn failed_case(name: str) -> Fault {
+    problem(2, "TEMPLATE_TEST_FAILED", "Template case ${quote(name)} did not match the expected result.")
+}
+
+priv fn test_output(input: Pin, files: Vec<Blob>, doc: toml.Value, row: toml.Value, name: str,
+    options: RenderOptions, tasks: Vec<Script>)
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let source = input.source.clone()
+    let pin = input.clone()
+    let ready = render_files(files, doc, mut pin, options)?
+    let _ = preparation_inputs(ready, tasks)?
+    let scratch = std.r#test.TempDir.with_prefix("afterborn-case-")?
+    defer scratch.close()?
+    let root = scratch.path()
+    init_repo(root, "sha1")?
+    let records = ingest(root, source, ready)?
+    pin.tasks = [script.task.clone() for script in tasks]
+    check_output_paths(records, [pin.clone()], [])?
+    let tree = write_index(root, records)?
+    let complete = records.clone()
+    for path in ["afterborn.toml", "afterborn.lock", source.recipe.clone()] {
+        if !path.is_empty() { complete.push(control(root, path, "")?) }
+    }
+    verify_namespace(root, write_index(root, complete)?)?
+    let index: Map<str, u64> = Map.new()
+    for i in 0..records.len() {
+        place_blob(root, records[i].path, ready[i])?
+        index.insert(records[i].path.clone(), i)
+    }
+    if row.get("expect") is .Some(expect) {
+        let .Table { entries } = expect else { fail invalid_template() }
+        for pair in entries {
+            let .Some(i) = index.lookup(pair.key) else { fail failed_case(name) }
+            let .Str { v } = pair.value else { fail invalid_template() }
+            if ready[i].bytes != std.bytes.of_str(v) { fail failed_case(name) }
+        }
+    }
+    if row.get("tree").is_some() && row.get_str("tree") != .Some(tree) { fail failed_case(name) }
+    for absent in string_list(row, "absent")? { if index.contains(absent) { fail failed_case(name) } }
+}
+
+priv fn run_cases(pin: Pin, files: Vec<Blob>, doc: toml.Value, tasks: Vec<Script>) -> Reply
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let cases = table_list(doc, "tests")?
+    if cases.is_empty() { fail problem(2, "NO_TEST_CASES", "Declare [[tests]] with a name, data and expected output or error.") }
+    let names: Vec<str> = []
+    for row in cases {
+        allow_keys(row, "name data expect absent tree error")?
+        let name = field(row, "name", "")?
+        if name.is_empty() || names.contains(name) { fail invalid_template() }
+        let error = field(row, "error", "")?
+        let positive = row.get("expect").is_some() || row.get("absent").is_some() || row.get("tree").is_some()
+        if positive != error.is_empty() || error == "TEMPLATE_TEST_FAILED" { fail invalid_template() }
+        let data = if row.get("data") is .Some(data_row) { answer_map(as_value(data_row)?)? } else { [] }
+        validate_answer_keys(data, [pin.source.id.clone()])?
+        let options = RenderOptions { inputs: Overrides { data: move data } }
+        let outcome = try {
+            test_output(pin, files, doc, row, name, options, tasks)?
+            ""
+        } catch {
+            Fault { status: 130, .. } => fail interrupted(),
+            Fault { code, .. } => code.clone(),
+            _ => ?,
+        }
+        if outcome != error { fail failed_case(name) }
+        names.push(name.clone())
+    }
+    Reply { text: "Passed ${names.len()} template cases.", data: "{\"passed\":${std.json.encode(names)}}" }
+}
+
+pub fn template_command(q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let scratch = std.r#test.TempDir.with_prefix("afterborn-template-")?
+    defer scratch.close()?
+    let req = q.clone()
+    req.words = [q.word(1)]
+    let source = new_source(req, scratch.path())?
+    let lease = repository(scratch.path(), source, q.offline())?
+    defer lease.release()
+    let pin = if source.kind == "git" { pin_source(lease.dir, source)? }
+        else { Pin { source: source.clone(), revision: "", label: "directory snapshot" } }
+    let files = if source.kind == "git" { load_tree(lease.dir, pin.revision, source.subdir)? }
+        else { directory_files(lease.dir, source.subdir)? }
+    source.renderer = renderer(files, source.renderer)?
+    if source.renderer == "plain" { validate_links(files)? }
+    let opts = init_options(q, source)?
+    let compatible = imported_renderer(source.renderer)
+    let doc = template_doc(files, if compatible { "plain" } else { source.renderer.clone() }, opts.recipe)?
+    let questions = question_set(doc)?
+    let extra = ""
+    let features = ""
+    if compatible {
+        let imported = import_template(files, source.renderer)?
+        questions = imported.questions.clone()
+        extra = ",\"compatibility\":${std.json.encode(imported.report)}"
+        features = if imported.report.native { "\n  Supported by the built-in renderer" }
+            else { "\n  Unsupported template features  ${std.text.join(imported.report.requirements, ", ")}" }
+    }
+    let rules = compile_rules(doc)?
+    pin.source = source.clone()
+    define_migrations(doc, mut pin)?
+    let tasks = task_scripts(doc)?
+    if q.word(0) == "test" { return run_cases(pin, files, doc, tasks)? }
+    let cases = table_list(doc, "tests")?
+    let name = field(doc, "name", "Unnamed")?
+    let visible = "${quote(name)}  ${source.renderer}  ${files.len()} inputs"
+    visible.push(features)
+    if !pin.template_version.is_empty() { visible.push("  ${pin.template_version}") }
+    for script in tasks {
+        let row = TaskReview { source: source.id.clone(), task: script.task.clone(), state: "declared" }
+        visible.push("\n  ${row.describe()}")
+    }
+    for migration in pin.migrations {
+        visible.push("\n  ${migration.at}  ${migration.id}  ${migration.kind}  ${quote(migration.from)} → ${quote(migration.to)}")
+    }
+    for item in questions {
+        let state = if item.secret { "runtime only" } else if item.initial.is_some() { "default" }
+            else if item.required { "required" } else { "optional" }
+        visible.push("\n  ${item.key}  ${item.kind}  $state")
+    }
+    let summary = "{\"name\":${quote(name)},\"renderer\":${quote(source.renderer)},\"questions\":${std.json.encode(questions)},\"rules\":${rules.len()},\"tests\":${cases.len()},\"files\":${files.len()},\"version\":${quote(pin.template_version)},\"migrations\":${std.json.encode(pin.migrations)},\"tasks\":${std.json.encode([script.task.clone() for script in tasks])}$extra}"
+    Reply { text: move visible, data: move summary }
+}

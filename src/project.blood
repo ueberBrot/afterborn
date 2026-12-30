@@ -1,0 +1,227 @@
+namespace afterborn
+
+pub struct Project {
+    root: str,
+    head: str,
+    lock: Lock,
+    config: str,
+    accepted: str,
+    access: Option<SourceAccess> = .None,
+}
+
+pub fn open_project(allow_initial: bool = false, at: str = ".") -> Project needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let location = run_git(at, ["rev-parse", "--show-toplevel"])?
+    if location.status != 0 { fail problem(2, "NOT_A_PROJECT", "Run this command inside an Afterborn project.") }
+    let root = location.scalar()?
+    if at != "." && root != at { fail outside_scope() }
+    let head = git(root, ["rev-parse", "--verify", "HEAD"])?
+    let previous = run_git(root, ["show", "--no-ext-diff", "--no-textconv", "$head:afterborn.lock"])?
+    if previous.status != 0 {
+        if !allow_initial { fail no_project_base() }
+        let empty = Lock { manifest: "", pristine_tree: "", sources: [], files: [] }
+        return Project { root: move root, head: move head, lock: move empty, config: "", accepted: "" }
+    }
+    let accepted = previous.text()?
+    let lock = parse_lock(accepted)?
+    let working = control_text("$root/afterborn.toml")?
+    let committed = run_git(root, ["cat-file", "blob", "$head:afterborn.toml"])?
+    let config = if committed.status == 0 && std.text.replace(committed.text()?, "\r\n", "\n") == working { committed.text()? } else { working.clone() }
+    Project { root: move root, head: move head, lock: move lock, config: move config, accepted: move accepted }
+}
+
+pub const CURRENT_DESTINATION: str = "Afterborn cannot initialize the current directory."
+
+pub fn project_path(q: Request) -> str needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let path = q.word(1)
+    if path.is_empty() {
+        let source = q.word(0)
+        path = std.path.file_name(source) catch { _ => fail usage("Supply a destination directory.") }
+        if path.ends_with(".git") { path = path[0..path.len()-4].clone() }
+        if source.starts_with("@") { path = alias_name(source)? }
+    }
+    if path == "." || path == "./" { fail problem(5, "UNSAFE_PATH", CURRENT_DESTINATION) }
+    let full = absolute(path)?
+    let parent = std.path.parent(full) catch { _ => fail unsafe_path() }
+    let leaf = std.path.file_name(full) catch { _ => fail unsafe_path() }
+    relative_path(leaf)?
+    let base = std.sys.Fs.resolve(parent) catch { _ => fail usage("The destination parent must already exist.") }
+    "$base/$leaf"
+}
+
+priv fn empty_destination(path: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let .Some(info) = optional_stat(path)? else { return "" }
+    if info.kind != .Dir || !std.sys.Fs.list(path)?.is_empty() {
+        fail problem(5, "DESTINATION_EXISTS", "Use a new or empty destination directory.")
+    }
+    "${identity(info)}:${info.changed.ns}"
+}
+
+pub fn place_blob(root: str, path: str, file: Blob) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    managed_path(path)?
+    let full = "$root/$path"
+    let parent = std.path.parent(full) catch { _ => fail unsafe_path() }
+    std.sys.Fs.make_dir_all(parent)?
+    if file.mode == "120000" {
+        validate_link(path, file.bytes)?
+        let link = std.text.from_utf8(file.bytes) catch { _ => fail unsafe_path() }
+        std.sys.Fs.symlink(link, full)?
+    } else {
+        write_new(full, file.bytes, if file.mode == "100755" { 493 } else { 420 })?
+    }
+}
+
+pub fn init_repo(dir: str, format: str) needs { std.sys.Host } fails { Fault } {
+    let _ = git(dir, ["init", "--quiet", "--template=", "--initial-branch=main", "--object-format=$format"])?
+    let _ = git(dir, ["config", "--local", "core.autocrlf", "false"])?
+}
+
+priv fn show_file(entry: Record, file: Blob, mut text: str) -> str fails { Fault } {
+    if file.bytes.len() > 262_144 || file.mode == "120000" {
+        fail problem(5, "PREVIEW_FILE", "Choose a regular UTF-8 text file of at most 256 KiB.")
+    }
+    let body = text_input(file) catch { _ => fail problem(5, "PREVIEW_FILE", "Choose a UTF-8 text file without binary data.") }
+    if !blob_matches(body, entry.blob) { fail invalid_lock() }
+    let digest = task_hash(body)
+    text.push("\n  preview  ${quote(entry.path)} (${body.len()} bytes)\n    SHA-256  $digest")
+    for line in body.lines() { text.push("\n    │ $line") }
+    ",\"preview\":{\"path\":${quote(entry.path)},\"blob\":${quote(entry.blob)},\"digest\":${quote(digest)},\"text\":${quote(body)}}"
+}
+
+pub fn install(q: Request) -> Reply needs { std.sys.Host, Publish } fails { Fault, std.sys.IoError } {
+    let dest = project_path(q)?
+    let original = empty_destination(dest)?
+    let source = new_source(q, dest)?
+    let lease = repository(dest, source, q.offline())?
+    defer lease.release()
+    let dir = lease.dir.clone()
+    let parent = std.path.parent(dest) catch { _ => fail unsafe_path() }
+    let stage = "$parent/.afterborn-init-${random_id()?}"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    let staged = true
+    defer { if staged { std.sys.Fs.remove_tree(stage)? } }
+    let format = if source.kind == "directory" { "sha1" } else { git(dir, ["rev-parse", "--show-object-format"])? }
+    init_repo(stage, format)?
+    let opts = init_options(q, source)?
+    opts.root = dest.clone()
+    let Rendered { pin, files, records: inventory, .. } = render_source(stage, dir, source, .None, opts)?
+    if !source.recipe.is_empty() { recipe_collisions(inventory, [pin.clone()])? }
+    let config = with_owners(q, "format = 1\n${pin.source.toml_block()}")?
+    let lock = assemble(stage, config, [pin.clone()], inventory, [])?
+    let omit = init_policy(lock, review_decisions(q)?)?
+    let text = "Create ${quote(dest)} from ${quote(pin.label)} (${pin.revision})"
+    for entry in lock.files {
+        let verb = if omit.contains(entry.path) { "omit" } else { "add" }
+        text.push("\n  $verb ${quote(entry.path)} (${entry.mode}, ${entry.strategy})")
+    }
+    let controls: Vec<str> = ["afterborn.toml", "afterborn.lock"]
+    if !source.recipe.is_empty() { controls.push(source.recipe.clone()) }
+    for name in controls { text.push("\n  metadata ${quote(name)}") }
+    let dry = q.has("--dry-run")
+    let tasks = review_tasks(dest, lock.sources)
+    for row in tasks { text.push("\n  ${row.describe()}") }
+    if !dry && needs_preparation(tasks) { fail blocked_task() }
+    if !dry && has_prepared(tasks) && !q.has("--review") { fail task_review_needed() }
+    let warnings = rule_warnings(lock.sources)
+    if !dry {
+        let summary = text.clone()
+        for note in warnings { summary.push("\n  warning  ${note.message}") }
+        confirm(q, summary)?
+    }
+    let entries: Vec<Record> = []
+    let omitted: Vec<str> = []
+    let distinct_inputs = false
+    let requested = q.value("--show")
+    let show = if requested.starts_with("./") { requested[2..requested.len()].clone() } else { requested.clone() }
+    let preview = ""
+    for i in 0..files.len() {
+        if omit.contains(inventory[i].path) { omitted.push(inventory[i].path.clone()); continue }
+        let entry = lock.files[i].clone()
+        if entry.strategy == "append-unique" {
+            let appended = append_entries("", "", owned_text(stage, entry.blob)?, [])?
+            entry.introduced = appended.introduced.clone()
+            lock.files[i].introduced = entry.introduced.clone()
+            if !entry.parts.is_empty() {
+                distinct_inputs = true
+                files[i].bytes = std.bytes.of_str(appended.text)
+            }
+        }
+        if entry.path == show { preview = show_file(entry, files[i], mut text)? }
+        place_blob(stage, entry.path, files[i])?
+        entries.push(move entry)
+    }
+    if q.has("--show") && preview.is_empty() {
+        fail problem(5, "PREVIEW_FILE", "The selected path is absent from the generated files. Check the output path and prepare any required tasks.")
+    }
+    let preview_files = if dry { std.json.encode(entries) } else { "" }
+    let encoded = lock.checked_text(dry && needs_preparation(tasks))?
+    write_new("$stage/afterborn.toml", config, 420)?
+    write_new("$stage/afterborn.lock", encoded, 420)?
+    if !source.recipe.is_empty() {
+        let path = source.recipe.clone()
+        let data = Blob { path: path.clone(), mode: "100644", bytes: std.bytes.of_str(opts.recipe), origin: path.clone() }
+        place_blob(stage, path, data)?
+        entries.push(control(stage, path, opts.recipe)?)
+    }
+    entries.push(control(stage, "afterborn.toml", config)?)
+    entries.push(control(stage, "afterborn.lock", encoded)?)
+    if !dry && (has_prepared(tasks) || distinct_inputs || !omit.is_empty()) { retain_candidate(dest, stage, lock)? }
+    let tree = write_index(stage, entries)?
+    verify_namespace(stage, tree)?
+    let review = task_hash("init-v1\0$dest\0$tree")
+    q.check_review(review)?
+    if dry {
+        if has_prepared(tasks) { text.push("\n  review  $review") }
+        let guide = if needs_preparation(tasks) || has_prepared(tasks) { "tasks" } else { "overview" }
+        return Reply { preview_guide: move guide, warnings: move warnings, text: move text, data: "{\"changed\":false$preview,\"controls\":${std.json.encode(controls)},\"files\":$preview_files,\"tasks\":${std.json.encode(tasks)},\"reviewId\":${quote(review)},\"omitted\":${std.json.encode(omitted)},\"sources\":${std.json.encode(lock.sources)}}" }
+    }
+    check_identity(stage)?
+    let commit = run_git(stage, ["-c", "user.useConfigOnly=true", "commit", "-q", "-m", "Initialize project with Afterborn"])?
+    if commit.status != 0 { fail problem(6, "COMMIT_FAILED", "Git could not create the first commit. Check your identity, signing and hooks.") }
+    if git(stage, ["rev-parse", "HEAD^{tree}"])? != tree || !git(stage, ["status", "--porcelain=v1", "-z"])?.is_empty() {
+        fail problem(5, "INIT_MISMATCH", "The materialized tree differs from the reviewed inventory. Check Git attributes and filters.")
+    }
+    let head = git(stage, ["rev-parse", "HEAD"])?
+    if original.is_empty() {
+        publish_new(stage, dest)?
+        staged = false
+    } else {
+        if empty_destination(dest)? != original { fail destination_changed() }
+        publish_empty(stage, dest, original, mut staged)?
+    }
+    Reply { warnings: move warnings, text: "Created ${quote(dest)} at $head", data: "{\"changed\":true,\"after\":${quote(head)},\"sources\":${std.json.encode(lock.sources)}}" }
+}
+
+pub fn describe(p: Project, q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if q.command == "explain" {
+        let path = q.word(0)
+        relative_path(path)?
+        for entry in p.lock.files {
+            if entry.path == path {
+                let state = local_state(p, entry)?
+                let .Some(pin) = previous(p.lock.sources, entry.owner) else { fail invalid_lock() }
+                let text = "${quote(path)} ← ${entry.owner} (${entry.strategy}, $state)\n  ${quote(entry.origin)} at ${pin.revision}"
+                let owners = owners_for(p.lock.owners, path)
+                for rule in owners {
+                    let scope = if rule.keys.is_empty() { rule.start.clone() } else { std.text.join(rule.keys, ", ") }
+                    text.push("\n  owner  ${rule.source}  ${rule.strategy}  ${quote(scope)}")
+                }
+                let matched: Vec<RuleReport> = []
+                for rule in pin.rules {
+                    if !entry.rules.contains(rule.position) { continue }
+                    text.push("\n  rule ${rule.position}  ${rule.kind}")
+                    matched.push(rule.clone())
+                }
+                return Reply { text: move text,
+                    data: "{\"entry\":${std.json.encode(entry)},\"owners\":${std.json.encode(owners)},\"local\":${quote(state)},\"revision\":${quote(pin.revision)},\"rules\":${std.json.encode(matched)}}" }
+            }
+        }
+        return Reply { text: "${quote(path)} is unmanaged.", data: "{\"local\":\"unmanaged\"}" }
+    }
+    if q.command == "check" {
+        verify_project(p)?
+        return Reply { text: "Accepted baseline verified.", data: "{\"verified\":true}" }
+    }
+    let lines: Vec<str> = []
+    for pin in p.lock.sources { lines.push("${pin.source.id}  ${quote(pin.source.repo)}  ${quote(pin.label)}  ${pin.revision}") }
+    Reply { text: std.text.join(lines, "\n"), data: "{\"sources\":${std.json.encode(p.lock.sources)}}" }
+}

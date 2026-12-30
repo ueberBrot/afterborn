@@ -1,0 +1,200 @@
+.story.rehearsal {
+  align-items: start;
+  --gutter-x: clamp(1rem, 3.2vw, 2rem);
+}
+.rehearsal:not([data-step]) .privacy,
+.rehearsal [hidden] {
+  display: none;
+}
+.rehearsal > div:first-child {
+  padding-block-start: clamp(0rem, 6.6vw, 5.6rem);
+}
+.example {
+  min-width: 0;
+}
+.file {
+  background: var(--night);
+  border: 1px solid var(--edge);
+  border-radius: 0.7rem;
+  overflow: clip;
+  box-shadow: 0 1.5rem 3rem -2.45rem #000b;
+}
+.file-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.95rem var(--gutter-x);
+  border-bottom: 1px solid var(--edge);
+  font: 400 0.96rem var(--mono);
+}
+.file-title strong {
+  font-weight: 500;
+  color: var(--ink);
+}
+.file-title span {
+  font-size: 0.89rem;
+  color: var(--muted);
+}
+.rehearsal[data-step="conflict"] .file-title span {
+  color: var(--rose);
+}
+.file .contents {
+  padding-block: 1.15rem;
+  min-height: 13.9rem;
+}
+.code-line,
+.stages > div {
+  display: grid;
+  grid-template-columns: 1.55rem 1fr;
+  align-items: baseline;
+  padding: 0.12rem var(--gutter-x);
+  color: var(--muted);
+  font: 400 0.95rem/1.8 var(--mono);
+}
+.code-line code,
+.stages code {
+  font: inherit;
+  color: var(--text);
+  min-width: 0;
+}
+.code-line > span {
+  color: #988683;
+  user-select: none;
+  font-size: 0.83rem;
+}
+.code-line b {
+  font-weight: 500;
+  color: var(--sage);
+}
+.code-line.added {
+  background: #172319;
+}
+.code-line.removed {
+  background: #321519;
+}
+.code-line.added :is(span, code, b) {
+  color: var(--sage);
+}
+.code-line.removed :is(span, code, b) {
+  color: var(--rose);
+}
+.stages {
+  padding-bottom: 0.55rem;
+}
+.stages > div {
+  grid-template-columns: minmax(5.5rem, 26%) 1fr;
+  align-items: center;
+  background: #30171a;
+}
+.stages > div span {
+  font: 550 1rem var(--body);
+}
+.stages code {
+  color: #ffbeb3;
+}
+.example form {
+  background: var(--surface);
+  padding: 1.3rem var(--gutter-x) 1.5rem;
+  border-top: 1px solid var(--edge);
+}
+.example .verdict {
+  font-size: 1.12rem;
+  color: var(--ink);
+  margin: 0;
+  line-height: 1.45;
+}
+.edit {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.3rem 0.9rem;
+  margin-block-start: 1.08rem;
+  font-size: 1.03rem;
+  font-weight: 510;
+}
+.edit input {
+  display: block;
+  width: 100%;
+  padding: 0.62rem 0.85rem;
+  color: var(--ink);
+  background: var(--night);
+  border: 1px solid var(--faint);
+  border-radius: 0.34rem;
+  font: 400 1rem/1.4 var(--mono);
+}
+.buttons,
+.decisions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.68rem 1rem;
+  margin-top: 1.25rem;
+}
+.decisions {
+  gap: 0.5rem;
+}
+.decisions button {
+  padding-inline: 0.86rem;
+}
+.buttons button[type="reset"] {
+  margin-inline-start: auto;
+}
+.example .privacy,
+.walkthrough {
+  font-size: 1rem;
+  margin-block-start: 0.78rem;
+  color: var(--muted);
+}
+.walkthrough summary {
+  color: var(--amber);
+  cursor: pointer;
+  width: fit-content;
+  padding-block: 0.24rem;
+}
+.walkthrough ol {
+  color: var(--text);
+  padding-inline-start: 1.45rem;
+  font-size: 1.1rem;
+}
+.walkthrough li {
+  padding-top: 0.6rem;
+}
+@media (width < 50rem) {
+  .rehearsal > div:first-child {
+    padding-block-start: 0;
+  }
+}
+@media (width < 30rem) {
+  .edit {
+    grid-template-columns: 1fr;
+  }
+  .code-line,
+  .stages > div {
+    font-size: 0.86rem;
+  }
+  .file .contents {
+    min-height: 13rem;
+  }
+}
+@container front (width < 20rem) {
+  .story.rehearsal {
+    --gutter-x: 0.55rem;
+  }
+  .stages > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .edit input {
+    padding-inline: 0.4rem;
+  }
+}
+@media (forced-colors: active) {
+  .code-line.added,
+  .code-line.removed,
+  .stages {
+    border-left: 0.2rem solid Highlight;
+  }
+  .file {
+    border-color: CanvasText;
+  }
+}

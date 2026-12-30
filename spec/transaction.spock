@@ -1,0 +1,137 @@
+const RETARGET: Bool;
+const STEAL: Bool;
+const REPLAY: Bool;
+
+struct Transaction {
+    reviewed: Bool,
+    upstream: Nat,
+    owner: Nat,
+    journal: Nat,
+    commits: Nat,
+    applied: Nat,
+}
+
+impl Transaction {
+    action init() -> Transaction {
+        Transaction { reviewed: false, upstream: 1, owner: 0, journal: 0, commits: 0, applied: 0, }
+    }
+
+    action review(self) -> Transaction {
+        require !self.reviewed && self.commits == 0;
+        Self {
+            ..self,
+            reviewed: true,
+        }
+    }
+
+    action advance(self) -> Transaction {
+        require self.reviewed && self.upstream == 1;
+        Self {
+            ..self,
+            upstream: 2,
+        }
+    }
+
+    action begin(self, writer: Nat) -> Transaction {
+        require self.reviewed && self.commits == 0 && self.owner == 0;
+        require self.journal == 0 || STEAL;
+        Self {
+            ..self,
+            owner: writer,
+            journal: if self.journal == 0 { writer } else { self.journal },
+        }
+    }
+
+    action commit(self) -> Transaction {
+        require self.owner != 0;
+        require self.commits == 0 || REPLAY && self.commits == 1;
+        Self {
+            ..self,
+            commits: self.commits + 1,
+            applied: if RETARGET { self.upstream } else { 1 },
+        }
+    }
+
+    action interrupt(self) -> Transaction {
+        require self.owner != 0;
+        Self {
+            ..self,
+            owner: 0,
+        }
+    }
+
+    action reconcile(self, writer: Nat) -> Transaction {
+        require self.owner == 0 && self.journal == writer;
+        Self {
+            ..self,
+            owner: writer,
+        }
+    }
+
+    action finish(self) -> Transaction {
+        require self.owner != 0 && self.journal == self.owner;
+        Self {
+            ..self,
+            owner: 0,
+            journal: 0,
+        }
+    }
+
+    action next(self) -> Transaction {
+        any {
+            self.review(),
+            self.advance(),
+            self.begin(1),
+            self.begin(2),
+            self.commit(),
+            self.interrupt(),
+            self.reconcile(1),
+            self.reconcile(2),
+            self.finish(),
+            self,
+        }
+    }
+
+    fn fixed_target(self) -> Bool {
+        self.applied == if self.commits == 0 { 0 } else { 1 }
+    }
+
+    fn exclusive_writer(self) -> Bool {
+        self.owner == 0 || self.journal == self.owner
+    }
+
+    fn exactly_once(self) -> Bool {
+        self.commits <= 1
+    }
+}
+
+model transaction {
+    const RETARGET = false;
+    const STEAL = false;
+    const REPLAY = false;
+    init = Transaction::init;
+    next = Transaction::next;
+    invariants = [
+        Transaction::fixed_target,
+        Transaction::exclusive_writer,
+        Transaction::exactly_once,
+    ];
+}
+
+model moves_after_review {
+    ..transaction;
+    const RETARGET = true;
+    expect = invariant(Transaction::fixed_target);
+}
+
+model takes_foreign_journal {
+    ..transaction;
+    const STEAL = true;
+    expect = invariant(Transaction::exclusive_writer);
+}
+
+model commits_twice {
+    ..transaction;
+    const REPLAY = true;
+    expect = invariant(Transaction::exactly_once);
+}

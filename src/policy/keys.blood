@@ -1,0 +1,97 @@
+namespace afterborn
+
+pub struct KeyValue { encoded: str, raw: str }
+
+pub fn bad_structure() -> Fault {
+    problem(5, "UNSAFE_STRUCTURE", "Can't edit this document without risking other values. Check syntax, duplicate keys and the supported subset in afterborn guide ownership.")
+}
+
+priv fn format_of(rule: Ownership) -> str fails { Fault } {
+    if rule.path.ends_with(".json") { return "json" }
+    if rule.path.ends_with(".toml") { return "toml" }
+    if rule.path.ends_with(".yml") || rule.path.ends_with(".yaml") { return "yaml" }
+    fail invalid_policy()
+}
+
+priv fn lookup_key(rule: Ownership, text: str, path: str) -> Option<KeyValue> fails { Fault } {
+    let parts = selector_parts(path)?
+    match format_of(rule)? {
+        "json" => json_field(text, parts)?,
+        "toml" => toml_field(text, parts)?,
+        "yaml" => yaml_field(text, parts)?,
+        _ => fail bad_structure(),
+    }
+}
+
+priv fn set_key(rule: Ownership, text: str, path: str, target: Option<KeyValue>) -> str fails { Fault } {
+    let parts = selector_parts(path)?
+    let changed = match format_of(rule)? {
+        "json" => json_edit(text, parts, target)?,
+        "toml" => toml_edit(text, parts, target)?,
+        "yaml" => yaml_edit(text, parts, target)?,
+        _ => fail bad_structure(),
+    }
+    if changed.len() > 2_097_152 || !same_key(lookup_key(rule, changed, path)?, target) { fail bad_structure() }
+    changed
+}
+
+priv fn same_key(left: Option<KeyValue>, right: Option<KeyValue>) -> bool {
+    let .Some(a) = left else { return right.is_none() }
+    let .Some(b) = right else { return false }
+    a.encoded == b.encoded
+}
+
+pub fn reject_foreign_content(rule: Ownership, combined: str) fails { Fault } {
+    if rule.strategy == "managed-block" { reject_foreign_block(rule, combined)? }
+    for key in rule.keys {
+        if lookup_key(rule, combined, key)?.is_some() {
+            fail problem(5, "OVERLAPPING_KEYS", "Remove ${quote(key)} from the other input to ${quote(rule.path)}. Only ${quote(rule.source)} can supply this key.")
+        }
+    }
+}
+
+pub fn combine_keys(rule: Ownership, combined: str, next: str, first: bool) -> str fails { Fault } {
+    let out = if first { next.clone() } else { combined.clone() }
+    for key in rule.keys {
+        let value = lookup_key(rule, next, key)?
+        if !first {
+            if lookup_key(rule, out, key)?.is_some() { fail problem(5, "OVERLAPPING_KEYS", "The existing layer already supplies ${quote(key)}. Remove that value or assign it a distinct selector.") }
+            if value.is_some() { out = set_key(rule, out, key, value)? }
+        }
+    }
+    out
+}
+
+pub fn merge_keys(old: Option<str>, local: str, incoming: Option<str>, rules: Vec<Ownership>, choice: str) -> str fails { Fault } {
+    let result = local.clone()
+    let removals: Vec<(u64, str)> = []
+    for i in 0..rules.len() {
+        let rule = rules[i].clone()
+        for key in rule.keys {
+            let a: Option<KeyValue> = if old is .Some(text) { lookup_key(rule, text, key)? } else { .None }
+            let current = lookup_key(rule, local, key)?
+            let b: Option<KeyValue> = if incoming is .Some(text) { lookup_key(rule, text, key)? } else { .None }
+            if same_key(a, b) || same_key(current, b) { continue }
+            if !same_key(current, a) && choice != "upstream" {
+                if choice == "local" { continue }
+                fail decision_required(rule.path, "both sides changed ${quote(key)}")
+            }
+            if b.is_none() && format_of(rule)? == "yaml" { removals.push((i, key.clone())) }
+            else { result = set_key(rule, result, key, b)? }
+        }
+    }
+    for (i, key) in removals { result = set_key(rules[i], result, key, .None)? }
+    result
+}
+
+test "compare a key in three documents without taking unrelated upstream changes" {
+    let rules: Vec<Ownership> = [Ownership { path: "a.json", source: "app", strategy: "deep-merge", keys: ["port"] }]
+    let a: Option<str> = .Some("{\"port\":null}")
+    let b: Option<str> = .Some("{\"port\": 42,\"user\":0}")
+    let local = "{\"user\": 1, \"port\": 12}"
+    assert (try merge_keys(a, local, b, rules, "")).is_err()
+    assert merge_keys(a, local, b, rules, "local")? == local
+    assert merge_keys(a, local, b, rules, "upstream")? == "{\"user\": 1, \"port\": 42}"
+    assert merge_keys(a, local, a, rules, "")? == local
+    assert merge_keys(a, "{\"user\":1,\"port\":null}", .None, rules, "")? == "{\"user\":1}"
+}

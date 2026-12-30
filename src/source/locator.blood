@@ -1,0 +1,85 @@
+namespace afterborn
+
+pub fn bad_remote() -> Fault {
+    problem(2, "INVALID_REMOTE", "Use a credential-free HTTPS or SSH Git URL. Configure authentication in Git or SSH.")
+}
+
+priv fn safe_authority(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '.' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn remote_path(path: str) fails { Fault } {
+    if path.is_empty() || path == "/" || path.starts_with("-") || path.starts_with(":") { fail bad_remote() }
+    for segment in path.split("/") {
+        let name = ""
+        std.url.decode_segment(segment, mut name) catch { _ => fail bad_remote() }
+        if name == ".." || name == "." || name.contains("\\") || name.contains("/") { fail bad_remote() }
+        for c in name.chars() { if c < ' ' || c == '\u{7f}' { fail bad_remote() } }
+    }
+}
+
+pub fn transport(repo: str) -> str fails { Fault } {
+    if !repo.contains(":") { return "" }
+    if repo.starts_with("-") || repo.contains("\\") || repo.contains("?") || repo.contains("#") { fail bad_remote() }
+    for c in repo.chars() { if c <= ' ' || c == '\u{7f}' { fail bad_remote() } }
+    if repo.contains("://") {
+        if !repo.starts_with("https://") && !repo.starts_with("ssh://") { fail bad_remote() }
+        let url = std.url.parse(repo) catch { _ => fail bad_remote() }
+        if url.host.is_empty() || url.host.starts_with("-") || url.port == .Some(0) { fail bad_remote() }
+        let rest = repo[url.scheme.len()+3..repo.len()].clone()
+        let authority = rest.split("/")[0].clone()
+        if authority.is_empty() || authority.contains("%") || authority.contains("@") &&
+            (url.scheme != "ssh" || !safe_authority(url.userinfo)) { fail bad_remote() }
+        if !url.userinfo.is_empty() && (url.scheme != "ssh" || !safe_authority(url.userinfo)) { fail bad_remote() }
+        let slash = rest.find("/") catch { _ => fail bad_remote() }
+        remote_path(rest[slash+1..rest.len()].clone())?
+        return url.scheme.clone()
+    }
+    let colon = repo.find(":") catch { _ => fail bad_remote() }
+    let host = repo[0..colon].clone().split("@")
+    if host.len() > 2 { fail bad_remote() }
+    for part in host { if !safe_authority(part) { fail bad_remote() } }
+    remote_path(repo[colon+1..repo.len()].clone())?
+    "ssh"
+}
+
+pub fn expand(input: str) -> str fails { Fault } {
+    if input.starts_with("gh:") || input.starts_with("gl:") {
+        let path = input[3..input.len()].clone()
+        if path.starts_with("/") || !path.contains("/") { fail bad_remote() }
+        let host = if input.starts_with("gh:") { "github.com" } else { "gitlab.com" }
+        return "https://$host/$path"
+    }
+    if input.starts_with("file://") {
+        if !input.starts_with("file:///") || input.contains("?") || input.contains("#") { fail bad_remote() }
+        let name = ""
+        std.url.decode_component(input[7..input.len()].clone(), mut name) catch { _ => fail bad_remote() }
+        if name.contains("\0") || name.contains(":") { fail bad_remote() }
+        return name
+    }
+    input.clone()
+}
+
+test "known remote formats keep SSH aliases and nested namespaces" {
+    assert transport(expand("gh:org/repo")?)? == "https"
+    assert expand("gl:group/nested/repo")? == "https://gitlab.com/group/nested/repo"
+    assert expand("file:///project%20files")? == "/project files"
+    for name in ["git@host:group/team/starter.git", "ssh://git@dev:2222/team/starter", "alias:org/repo", "ssh://dev.example.org/template"] {
+        assert transport(name)? == "ssh"
+    }
+    assert transport("https://server:9443/path/for/team.git")? == "https"
+    assert transport("../templates/service")?.is_empty()
+}
+
+test "credentials and ambiguous transports are rejected before starting Git" {
+    for name in ["https://user@host/path", "https://user:pass@host/path", "ssh://git:password@host/path", "ext::other",
+        "git://example/repo", "http://example/repo", "ssh://host/p?token=private", "https://host/%0a", "git@-bad:repo",
+        "https://host/a/../b", "ssh://host:0/x", "ssh://host/a#token", "file://third-party/path", "alias:-option"] {
+        assert (try transport(name)).is_err()
+    }
+}

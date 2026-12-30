@@ -1,0 +1,20 @@
+{
+  "name": "afterborn-site",
+  "private": true,
+  "description": "The Afterborn website and user guides.",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@astrojs/starlight": "0.43.4",
+    "@fontsource-variable/newsreader": "6.0.1",
+    "@fontsource-variable/source-sans-3": "6.0.1",
+    "@fontsource-variable/spline-sans-mono": "6.0.1",
+    "astro": "7.5.3"
+  },
+  "devDependencies": {
+    "@astrojs/markdown-satteri": "0.5.1",
+    "@astrojs/ts-content-mapper": "0.2.1",
+    "@types/node": "26.6.12",
+    "tsrs": "7.1.0-rc.5"
+  }
+}

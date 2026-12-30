@@ -1,0 +1,287 @@
+namespace afterborn
+
+pub struct Blob { path: str, mode: str, bytes: Vec<u8>, origin: str, rules: Vec<u64> = [] }
+
+pub fn object_error() -> Fault { problem(6, "OBJECT_UNAVAILABLE", "Git did not return the requested object. Verify that all referenced objects are available.") }
+
+priv fn start_batch(repo: str) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo.clone()
+    cmd.env = .Some(repo_env(repo))
+    cmd.args = ["cat-file", "--batch-command", "--buffer"]
+    cmd.stderr = .Null
+    cmd.timeout_ns = 120_000_000_000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn next_blob(mut child: std.sys.IoChild, signals: std.sys.SignalWatcher, id: str, remaining: u64, mut frame: std.bytes.Bytes) -> Vec<u8>
+    needs { std.sys.Signals, std.sys.Clock } fails { Fault, std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let header: u64 = 0
+    let expected: u64 = 0
+    loop {
+        check_cancel(signals, started)?
+        if header == 0 {
+            if std.bytes.find_byte_opt(frame.view_of(), 10) is .Some(end) {
+                if end > 128 { fail object_error() }
+                let line = std.text.from_utf8_slice(frame.view_range(0, end)) catch { _ => fail object_error() }
+                let parts = line.split(" ")
+                if parts.len() != 3 || parts[0] != id || parts[1] != "blob" { fail object_error() }
+                let length = std.num.parse_u64(parts[2]) catch { _ => fail object_error() }
+                if length > 67_108_864 || length > remaining { fail problem(5, "SIZE_LIMIT", "A file exceeds 64 MiB or the selected source exceeds 256 MiB.") }
+                header = end + 1
+                expected = length + header + 1
+            } else if frame.len() > 128 { fail object_error() }
+        }
+        if header != 0 && frame.len() >= expected {
+            if frame.view_of()[expected-1] != 10 { fail object_error() }
+            let body = frame.view_range(header, expected-1)
+            if !blob_matches(body, id) { fail object_error() }
+            let bytes = body.to_vec()
+            frame.consume(expected)
+            return move bytes
+        }
+        let n = child.read_stdout_within(mut frame, 25_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 {
+            if child.wait_within(25_000_000)? is .Some(exit) { let _ = git_exit(exit)? }
+            fail object_error()
+        }
+    }
+}
+
+priv fn send_window(mut child: std.sys.IoChild, signals: std.sys.SignalWatcher, input: str)
+    needs { std.sys.Signals, std.sys.Clock } fails { Fault, std.sys.IoError } {
+    let writing = std.sys.Clock.now()
+    check_cancel(signals, writing)?
+    child.write_all(input) catch { _ => {
+        check_cancel(signals, writing)?
+        if child.wait_within(25_000_000)? is .Some(exit) { let _ = git_exit(exit)? }
+        fail object_error()
+    } }
+}
+
+priv struct BlobRequest { mode: str, id: str, path: str }
+
+priv fn request_for(row: str) -> BlobRequest fails { Fault } {
+    let tab = row.find("\t") catch { _ => fail object_error() }
+    let meta = row[0..tab].clone().split(" ")
+    if meta.len() != 3 || !git_oid(meta[2]) { fail object_error() }
+    if meta[1] != "blob" || (meta[0] != "100644" && meta[0] != "100755" && meta[0] != "120000") {
+        fail problem(5, "UNSUPPORTED_ENTRY", "Git submodules and special file types need explicit materialization.")
+    }
+    let path = row[tab+1..row.len()].clone()
+    relative_path(path)?
+    BlobRequest { path: move path, id: meta[2].clone(), mode: meta[0].clone() }
+}
+
+pub fn load_tree(repo: str, revision: str, subdir: str) -> Vec<Blob>
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if !git_oid(revision) { fail object_error() }
+    let root = if subdir == "." { revision.clone() } else { "$revision:$subdir" }
+    let listing = run_git(repo, ["ls-tree", "-rz", root])?
+    if listing.status != 0 { fail problem(6, "MISSING_SUBDIR", "The selected directory is absent at this revision.") }
+    let rows = listing.text()?.split("\0")
+    if rows.len() > 100_001 { fail problem(5, "FILE_LIMIT", "Select a smaller directory with at most 100,000 files.") }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close()?
+    let child = start_batch(repo)?
+    defer child.abort()
+    let files: Vec<Blob> = []
+    let remaining: u64 = 268_435_456
+    let frame = std.bytes.Bytes.new()
+    let start: u64 = 0
+    while start < rows.len() {
+        let end = std.num.min(start+32, rows.len())
+        let batch: Vec<BlobRequest> = []
+        let input = ""
+        for i in start..end {
+            if rows[i].is_empty() { continue }
+            let item = request_for(rows[i])?
+            input.push("contents ${item.id}\n")
+            batch.push(move item)
+        }
+        start = end
+        if batch.is_empty() { continue }
+        input.push("flush\n")
+        send_window(mut child, signals, input)?
+        for item in batch {
+            let bytes = next_blob(mut child, signals, item.id, remaining, mut frame)?
+            remaining -= bytes.len()
+            if item.mode == "120000" { validate_link(item.path, bytes)? }
+            reject_pointer(bytes)?
+            files.push(Blob { path: item.path.clone(), origin: item.path.clone(), mode: item.mode.clone(), bytes: move bytes })
+        }
+        if frame.len() != 0 { fail object_error() }
+    }
+    child.close_stdin()
+    let started = std.sys.Clock.now()
+    let eof = false
+    loop {
+        check_cancel(signals, started)?
+        if !eof {
+            let extra = child.read_stdout_within(mut frame, 25_000_000) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                _ => ?,
+            }
+            if extra != 0 { fail object_error() }
+            eof = true
+        }
+        if child.wait_within(25_000_000)? is .Some(exit) {
+            if git_exit(exit)? != 0 { fail object_error() }
+            break
+        }
+    }
+    files
+}
+
+pub fn write_index(repo: str, files: Vec<Record>) -> str
+    needs { std.sys.Host } fails { Fault } {
+    let _ = git(repo, ["read-tree", "--empty"])?
+    let input = std.bytes.Bytes.new()
+    for entry in files {
+        input.push_str("${entry.mode} ${entry.blob}\t${entry.path}\0")
+    }
+    let _ = git_input(repo, ["update-index", "-z", "--index-info"], input.view_of())?
+    git(repo, ["write-tree"])?
+}
+
+pub fn blob_id(repo: str, content: str) -> str needs { std.sys.Host } fails { Fault } {
+    let id = git_input(repo, ["hash-object", "--no-filters", "-w", "--stdin"], content)?
+    if !git_oid(id) { fail object_error() }
+    id
+}
+
+pub fn control(repo: str, path: str, text: str) -> Record needs { std.sys.Host } fails { Fault } {
+    Record { owner: "", path: path.clone(), mode: "100644", origin: path.clone(), blob: blob_id(repo, text)? }
+}
+
+priv fn write_blobs(repo: str, files: Vec<Blob>, start: u64, end: u64)
+    -> Vec<str> needs { std.sys.Host } fails { Fault } {
+    if end == start+1 {
+        return [git_input(repo, ["hash-object", "--no-filters", "-w", "--stdin"], files[start].bytes)?]
+    }
+    let input = std.bytes.Bytes.new()
+    for i in start..end {
+        let mark = i - start + 1
+        input.push_str("blob\nmark :$mark\ndata ${files[i].bytes.len()}\n")
+        input.push_bytes(files[i].bytes)
+        input.push_str("\nget-mark :$mark\n")
+    }
+    input.push_str("done\n")
+    git_input(repo, ["fast-import", "--quiet", "--done"], input.view_of())?.lines()
+}
+
+pub fn ingest(repo: str, source: Source, files: Vec<Blob>) -> Vec<Record>
+    needs { std.sys.Host } fails { Fault } {
+    let records: Vec<Record> = []
+    let start: u64 = 0
+    while start < files.len() {
+        let end = start
+        let bytes: u64 = 0
+        while end < files.len() && end - start < 16_384 {
+            let next = bytes + files[end].bytes.len()
+            if end > start && next > 8_388_608 { break }
+            reject_pointer(files[end].bytes)?
+            bytes = next
+            end += 1
+        }
+        let ids = write_blobs(repo, files, start, end)?
+        if ids.len() != end-start { fail object_error() }
+        for i in start..end {
+            let full = source.output_path(files[i].path)
+            managed_path(full)?
+            let id = ids[i-start].clone()
+            if !git_oid(id) || !blob_matches(files[i].bytes, id) { fail object_error() }
+            records.push(Record { path: move full, mode: files[i].mode.clone(), blob: move id,
+                owner: source.id.clone(), origin: files[i].origin.clone(), rules: files[i].rules.clone() })
+        }
+        start = end
+    }
+    records
+}
+
+pub fn blob_matches(bytes: [u8], id: str) -> bool { blob_digest(bytes, id.len()) == id }
+
+pub fn blob_digest(bytes: [u8], length: u64) -> str {
+    let header = "blob ${bytes.len()}\0"
+    if length == 40 {
+        let digest = std.crypto.Sha1.new()
+        digest.update(header)
+        digest.update(bytes)
+        std.enc.hex_str(digest.finish())
+    } else {
+        let digest = std.crypto.Sha256.new()
+        digest.update(header)
+        digest.update(bytes)
+        std.enc.hex_str(digest.finish())
+    }
+}
+
+pub fn reject_pointer(bytes: [u8]) fails { Fault } {
+    if bytes.len() > 1024 || bytes.len() < 100 { return }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return }
+    let lines: Vec<str> = []
+    for line in text.trim().lines() { if !line.is_empty() { lines.push(line.clone()) } }
+    if lines.len() < 3 || (lines[0] != "version https://git-lfs.github.com/spec/v1" &&
+        lines[0] != "version https://hawser.github.com/spec/v1") { return }
+    let ranks: Set<str> = Set.new()
+    for i in 1..lines.len()-2 {
+        let items = lines[i].split(" ")
+        if items.len() != 2 || !items[0].starts_with("ext-") || items[0].len() < 7 || items[0].byte(5) != 45 ||
+            items[0].byte(4) < 48 || items[0].byte(4) > 57 || !items[1].starts_with("sha256:") ||
+            items[1].len() != 71 || !git_oid(items[1][7..71].clone()) ||
+            !ranks.insert(items[0][4..5].clone()) { return }
+    }
+    let oid = lines[lines.len()-2].clone()
+    let size = lines[lines.len()-1].clone()
+    if !size.starts_with("size ") { return }
+    let length: Option<u64> = try std.num.parse_u64(size[5..size.len()].clone())
+    if oid.starts_with("oid sha256:") && oid.len() == 75 && git_oid(oid[11..oid.len()].clone()) &&
+        length.is_some() {
+        fail problem(5, "LFS_POINTER", "The selected tree contains an LFS pointer. Supply the actual contents first.")
+    }
+}
+
+test "both LFS signatures require a complete pointer, including any extension fields" {
+    let hash = "3141592653589793238462643383279502884197169399375105820974944592"
+    let tail = "oid sha256:$hash\nsize 999\n\n"
+    for host in ["git-lfs.github.com", "hawser.github.com"] {
+        let start = "version https://$host/spec/v1\n"
+        reject_pointer("${start}This header begins the guide.\n$hash\n")?
+        reject_pointer("${start}arbitrary prose\n$tail")?
+        reject_pointer("${start}oid sha256:$hash\n")?
+        for extension in ["", "\n", "ext-0-filter sha256:$hash\n"] {
+            assert (try reject_pointer("$start$extension$tail")).is_err()
+        }
+    }
+}
+
+test "cancel between batches before issuing another Git read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close()?
+        let child = std.sys.spawn_io(std.sys.command("cat"), std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer child.abort()
+        send_window(mut child, signals, "first\n")?
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let code = ""
+            send_window(mut child, signals, "second\n") catch {
+                Fault { code: value, .. } => { code = value.clone() },
+                _ => ?,
+            }
+            assert code == "INTERRUPTED"
+        }
+        child.close_stdin()
+        let output = std.bytes.Bytes.new()
+        while child.read_stdout_within(mut output, 1_000_000_000)? != 0 {}
+        assert std.text.from_utf8_slice(output.view_of())? == "first\n"
+    }
+}

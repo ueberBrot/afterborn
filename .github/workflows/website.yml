@@ -1,0 +1,75 @@
+name: Website
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: afterborn-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'ueberBrot/afterborn' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      identity: ${{ steps.release.outputs.identity }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - name: Verify public downloads
+        id: release
+        env:
+          AFTERBORN_PAGES: ${{ vars.AFTERBORN_PAGES }}
+          HAS_PAGES: ${{ github.event.repository.has_pages }}
+        run: node scripts/release/pages.ts
+      - name: Build the project site
+        env:
+          AFTERBORN_BASE: /afterborn
+          AFTERBORN_SITE_RELEASE: ${{ steps.release.outputs.version }}
+        run: |
+          bun run vp run site:check
+          bun run vp run site:build
+          node scripts/site.ts
+      - if: steps.release.outputs.version != ''
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: apps/site/dist
+
+  deploy:
+    if: >-
+      needs.build.outputs.version != '' && vars.AFTERBORN_PAGES == 'enabled' && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - name: Recheck the downloads, release and branch before deployment
+        id: release
+        env:
+          AFTERBORN_PAGES: ${{ vars.AFTERBORN_PAGES }}
+          HAS_PAGES: ${{ github.event.repository.has_pages }}
+          DEPLOY_VERSION: ${{ needs.build.outputs.version }}
+          DEPLOY_IDENTITY: ${{ needs.build.outputs.identity }}
+        run: node scripts/release/pages.ts
+      - id: deployment
+        if: >-
+          steps.release.outputs.version != '' && steps.release.outputs.version == needs.build.outputs.version && steps.release.outputs.identity != '' && steps.release.outputs.identity == needs.build.outputs.identity
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

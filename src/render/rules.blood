@@ -1,0 +1,216 @@
+namespace afterborn
+
+@derive(std.Json, Eq)
+pub struct RuleReport { kind: str, position: u64, matched: u64 = 0 }
+
+pub struct Rule {
+    report: RuleReport,
+    paths: Vec<regex.Matcher> = [],
+    condition: str = "",
+    literal: str = "",
+    value: str = "",
+    literal_mask: Vec<u8> = [],
+    ready: bool = false,
+}
+
+pub fn string_list(row: toml.Value, key: str) -> Vec<str> fails { Fault } {
+    if row.get(key).is_none() { return [] }
+    let .Some(values) = row.get_array(key) else { fail invalid_template() }
+    let result: Vec<str> = []
+    for item in values {
+        let .Str { v } = item else { fail invalid_template() }
+        if v.is_empty() { fail invalid_template() }
+        result.push(v.clone())
+    }
+    result
+}
+
+pub fn table_list(row: toml.Value, key: str) -> Vec<toml.Value> fails { Fault } {
+    if row.get(key).is_none() { return [] }
+    let .Some(values) = row.get_array(key) else { fail invalid_template() }
+    if values.len() > 512 { fail expansion_limit() }
+    for item in values { if !(item is .Table { .. }) { fail invalid_template() } }
+    values
+}
+
+pub fn glob(pattern: str) -> regex.Matcher fails { Fault } {
+    if pattern.len() > 1024 { fail expansion_limit() }
+    relative_path(pattern)?
+    let source = "^"
+    let parts = pattern.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part == "**" {
+            source.push(if i + 1 == parts.len() { "[\\s\\S]*" } else { "([^/]+/)*" })
+            continue
+        }
+        if part.contains("**") { fail invalid_template() }
+        for c in part.chars() {
+            if c == '*' { source.push("[^/]*"); continue }
+            if match c { '.' | '+' | '?' | '^' | '$' | '(' | ')' | '{' | '}' | '|' | '[' | ']' => true, _ => false } { source.push("\\") }
+            source.push_char(c)
+        }
+        if i + 1 != parts.len() { source.push("/") }
+    }
+    source.push("$")
+    regex.Matcher.compile(source, regex.CompileOptions {}) catch { _ => fail invalid_template() }
+}
+
+pub fn compile_rules(doc: toml.Value) -> Vec<Rule> fails { Fault } {
+    let rules: Vec<Rule> = []
+    for pattern in string_list(doc, "exclude")? {
+        rules.push(Rule { paths: [glob(pattern)?], report: RuleReport { kind: "exclude", position: rules.len()+1 } })
+    }
+    for kind in ["include", "replace", "rename"] {
+        for row in table_list(doc, kind)? {
+            let rule = Rule { report: RuleReport { kind: kind.clone(), position: rules.len()+1 } }
+            if kind != "rename" {
+                let patterns = string_list(row, "paths")?
+                if patterns.is_empty() || patterns.len() > 128 { fail invalid_template() }
+                for pattern in patterns { rule.paths.push(glob(pattern)?) }
+            }
+            if kind == "include" {
+                allow_keys(row, "paths when")?
+                rule.condition = field(row, "when", "")?
+                if rule.condition.is_empty() { fail invalid_template() }
+            } else if kind == "replace" {
+                allow_keys(row, "paths literal value")?
+                rule.literal = field(row, "literal", "")?
+                let .Some(value) = row.get_str("value") else { fail invalid_template() }
+                if rule.literal.is_empty() { fail invalid_template() }
+                rule.value = value.clone()
+            } else {
+                allow_keys(row, "from to")?
+                rule.literal = field(row, "from", "")?
+                relative_path(rule.literal)?
+                rule.value = field(row, "to", "")?
+                if rule.value.is_empty() { fail invalid_template() }
+            }
+            rules.push(move rule)
+        }
+    }
+    if rules.len() > 512 { fail expansion_limit() }
+    rules
+}
+
+priv fn subtree(path: str, base: str) -> bool { path == base || path.starts_with("$base/") }
+
+priv fn prepare_rule(mut rules: Vec<Rule>, i: u64, scope: Context, mut budget: Budget) fails { Fault } {
+    if rules[i].ready { return }
+    rules[i].ready = true
+    let kind = rules[i].report.kind.clone()
+    if kind == "exclude" { return }
+    if kind == "include" {
+        rules[i].value = if scope.condition(rules[i].condition)? { "true" } else { "false" }
+        return
+    }
+    let parts = tokens(rules[i].value)?
+    let expanded = Expansion { track: kind == "replace" }
+    render_range(parts, 0, parts.len(), scope, mut budget, mut expanded)?
+    let to = expanded.text
+    if kind == "rename" {
+        relative_path(to)?
+        for other in rules {
+            if other.report.kind != "rename" || other.report.position == i+1 && to == other.literal { continue }
+            if subtree(to, other.literal) || subtree(other.literal, to) ||
+                other.report.position != i+1 && (subtree(other.literal, rules[i].literal) || subtree(rules[i].literal, other.literal)) {
+                fail problem(5, "AMBIGUOUS_RENAME", "A rename overlaps another source or creates a cycle.")
+            }
+        }
+    }
+    if !expanded.literal.is_empty() {
+        expanded.literal.resize_u8(to.len()+1, 0)
+        rules[i].literal_mask = expanded.literal
+    }
+    rules[i].value = move to
+}
+
+priv fn Rule.applies(rule: Rule, name: str) -> bool {
+    if rule.report.kind == "rename" { return subtree(name, rule.literal) }
+    for pattern in rule.paths { if pattern.matches(name) { return true } }
+    false
+}
+
+pub fn text_input(blob: Blob) -> str fails { Fault } {
+    if blob.mode == "120000" || std.bytes.find_byte_opt(blob.bytes, 0).is_some() {
+        fail problem(5, "BINARY_TEMPLATE", "A text operation selected a binary file or symbolic link.")
+    }
+    std.text.from_utf8(blob.bytes) catch { _ => fail problem(5, "BINARY_TEMPLATE", "Select UTF-8 text files for rendering.") }
+}
+
+priv struct RuleOutput {
+    literal: Vec<u8> = [],
+    prefix: u64 = 0,
+}
+
+priv fn append_mask(mut mask: Vec<u8>, at: u64, source: [u8], from: u64, to: u64) {
+    let boundary = mask.len() > at && mask[at] == EMPTY_BOUNDARY
+    mask.resize_u8(at, 0)
+    if source.is_empty() { mask.resize_u8(at + (to-from), 0) }
+    else { mask.push_bytes(source[from..to]) }
+    if !source.is_empty() && source[to] == EMPTY_BOUNDARY { mask.push(EMPTY_BOUNDARY) }
+    if boundary {
+        if mask.len() == at { mask.push(EMPTY_BOUNDARY) }
+        else if mask[at] == 0 { mask[at] = EMPTY_BOUNDARY }
+    }
+}
+
+priv fn replace_text(mut file: Blob, rule: Rule, mut budget: Budget, mut output: RuleOutput) -> bool fails { Fault } {
+    let text = text_input(file)?
+    if text.len() > 4_194_304 { fail expansion_limit() }
+    let next: u64 = 0
+    let result = ""
+    let literal: Vec<u8> = []
+    while std.text.find_sub_in(text, next, text.len(), rule.literal) is .Some(found) {
+        append_mask(mut literal, result.len(), output.literal, next, found)
+        append_text(mut result, text[next..found].clone(), mut budget)?
+        next = found + rule.literal.len()
+        let at = result.len()
+        append_text(mut result, rule.value, mut budget)?
+        if !output.literal.is_empty() && (output.literal[found] == LITERAL_BYTE ||
+            std.bytes.find_byte2(output.literal, found+1, next, LITERAL_BYTE, EMPTY_BOUNDARY) < next) {
+            mark_literal(mut literal, at, result.len())
+        } else { append_mask(mut literal, at, rule.literal_mask, 0, rule.value.len()) }
+    }
+    if next == 0 { return false }
+    append_mask(mut literal, result.len(), output.literal, next, text.len())
+    append_text(mut result, text[next..text.len()].clone(), mut budget)?
+    literal.resize_u8(result.len()+1, 0)
+    output.literal = move literal
+    file.bytes = std.bytes.of_str(result)
+    true
+}
+
+priv fn apply_rules(mut file: Blob, mut rules: Vec<Rule>, scope: Context, mut budget: Budget, mut output: RuleOutput) -> bool fails { Fault } {
+    for i in 0..rules.len() {
+        if budget.steps == 0 { fail expansion_limit() }
+        budget.steps -= 1
+        if !rules[i].applies(file.origin) { continue }
+        prepare_rule(mut rules, i, scope, mut budget)?
+        match rules[i].report.kind {
+            "exclude" => { rules[i].report.matched += 1; return false }
+            "include" => {
+                if rules[i].value != "true" { rules[i].report.matched += 1; return false }
+            }
+            "replace" => { if !replace_text(mut file, rules[i], mut budget, mut output)? { continue } }
+            "rename" => {
+                let at = rules[i].literal.len()
+                output.prefix = rules[i].value.len()
+                file.path = "${rules[i].value}${file.origin[at..file.origin.len()]}"
+            }
+            _ => fail invalid_template(),
+        }
+        rules[i].report.matched += 1
+        file.rules.push(i + 1)
+    }
+    true
+}
+
+test "globs are project relative and recursive segments can match zero directories" {
+    assert glob("docs/**")?.matches("docs/internal/page")
+    assert !glob("docs/*")?.matches("docs/internal/page")
+    assert glob("**/*.md")?.matches("README.md")
+    assert glob("**/*.md")?.matches("a/b/read me.md")
+    assert !glob("**/*.md")?.matches("a/b/read me0md")
+    assert !glob("*.md")?.matches("docs/intro.md")
+}

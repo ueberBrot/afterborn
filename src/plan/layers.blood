@@ -1,0 +1,154 @@
+namespace afterborn
+
+priv fn local_difference(current: Map<str, Record>, record: Record) -> str {
+    let .Some(file) = current.lookup(record.path) else { return "deleted" }
+    if file.blob == record.blob && file.mode == record.mode { "unchanged" } else { "edited" }
+}
+
+priv fn accepted_paths(p: Project, entries: Vec<Record>, allowed: Vec<str>) -> Application
+    needs { std.sys.Host } fails { Fault } {
+    let files = tree_records(p.root, p.head)?
+    let current = by_path(files)
+    let approved: Set<str> = Set.new()
+    for path in allowed {
+        managed_path(path)?
+        if !approved.insert(path.clone()) { fail usage("Specify each adopted file once.") }
+    }
+    let policy = Application {}
+    for item in entries {
+        if !current.contains(item.path) { files.push(item.clone()); continue }
+        if !approved.contains(item.path) && (item.strategy == "create-only" || item.strategy == "preserve" ||
+            structured(item.strategy) || item.strategy == "manual") { continue }
+        if !approved.remove(item.path) {
+            fail problem(5, "PROJECT_OWNED", "${quote(item.path)} already belongs to the project. Keep it explicitly with --adopt-existing PATH or use --dest.")
+        }
+        policy.preserve.push(Drift { path: item.path.clone(), local: local_difference(current, item) })
+    }
+    if !approved.is_empty() { fail usage("Each --adopt-existing path must be an existing project file claimed by the new source.") }
+    ensure_distinct(files)?
+    policy
+}
+
+priv fn attach(store: str, p: Project, ws: Workspace, q: Request)
+    -> Preview needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let s = new_source(q, p.root)?
+    let declared = [pin.source.clone() for pin in p.lock.sources]
+    declared.push(s.clone())
+    let _ = order_sources(declared)?
+    let opts = init_options(q, s)?
+    opts.root = p.root.clone()
+    bind_inputs(mut opts, s, p.lock.sources)?
+    let lease = repository(p.root, s, q.offline())?
+    defer lease.release()
+    let ready = render_source(store, lease.dir, s, .None, opts)?
+    let pins = p.lock.sources.clone()
+    pins.push(ready.pin.clone())
+    let files: Vec<Record> = []
+    for pin in p.lock.sources {
+        for file in layer_files(p.lock.files, pin.source.id) { files.push(file.clone()) }
+    }
+    for entry in ready.records { files.push(entry.clone()) }
+    let config = p.config.clone()
+    if p.lock.sources.is_empty() {
+        config = toml.delete_path(config, "sources") catch { _ => fail invalid_config() }
+    }
+    let block = ready.pin.source.toml_block()
+    config.push(if config.contains("\r\n") { std.text.replace(block, "\n", "\r\n") } else { block.clone() })
+    config = with_owners(q, config)?
+    let target = assemble(store, config, pins, files, p.lock.seeded)?
+    let attached: Vec<Record> = []
+    for entry in target.files { if participants(entry).contains(s.id) { attached.push(entry.clone()) } }
+    let policy = accepted_paths(p, attached, q.all("--adopt-existing"))?
+    policy.decisions = review_decisions(q)?
+    merge_preview(store, p, ws, target, config, [s.id.clone()], [], policy)?
+}
+
+priv fn without_source(text: str, id: str) -> str fails { Fault } {
+    let doc = toml.parse(text) catch { _ => fail invalid_config() }
+    let .Some(entries) = doc.get_array("sources") else { fail invalid_config() }
+    let config = text.clone()
+    let rules = table_list(doc, "owners")?
+    let index = rules.len()
+    while index > 0 {
+        index -= 1
+        if rules[index].get_str("source") != .Some(id.clone()) { continue }
+        config = toml.delete_path(config, "owners[$index]") catch { _ => fail invalid_config() }
+    }
+    for i in 0..entries.len() {
+        if entries[i].get_str("id") != .Some(id.clone()) { continue }
+        config = toml.delete_path(config, "sources[$i]") catch { _ => fail invalid_config() }
+        if entries.len() == 1 {
+            config = toml.set_value(config, "sources", "[]") catch { _ => fail invalid_config() }
+        }
+        return config
+    }
+    fail usage("Unknown source ID.")
+}
+
+priv fn detach(store: str, p: Project, ws: Workspace, q: Request)
+    -> Preview needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let id = q.word(0)
+    let config = without_source(p.config, id)?
+    let sources = parse_manifest(config)?
+    let pins: Vec<Pin> = []
+    for source in sources {
+        let .Some(pin) = previous(p.lock.sources, source.id) else { fail invalid_lock() }
+        if source != pin.source { fail invalid_config() }
+        pins.push(pin.clone())
+    }
+    let current = by_path(tree_records(p.root, p.head)?)
+    let files: Vec<Record> = []
+    let policy = Application {}
+    for pin in pins {
+        for file in layer_files(p.lock.files, pin.source.id) { files.push(file.clone()) }
+    }
+    for entry in p.lock.files {
+        let owners = participants(entry)
+        if !owners.contains(id) { continue }
+        let local = local_difference(current, entry)
+        if q.has("--prune") && owners.len() == 1 && local == "unchanged" && entry.strategy != "manual" {
+            local = local_state(p, entry)?
+            if local == "unchanged" { policy.prune.push(entry.clone()); continue }
+        }
+        policy.preserve.push(Drift { path: entry.path.clone(), local: move local })
+    }
+    let target = assemble(store, config, pins, files, p.lock.seeded)?
+    merge_preview(store, p, ws, target, config, [id.clone()], [], policy)?
+}
+
+pub fn edit_layers(q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let p = open_project()?
+    let ws = workspace(p)?
+    preflight(p, ws)?
+    let scratch = std.r#test.TempDir.with_prefix("afterborn-layers-")?
+    defer scratch.close()?
+    let store = scratch.path()
+    prepare_store(store, p)?
+    verify_controls(store, p)?
+    verify_base(store, p, q.offline())?
+    let preview = if q.command == "add" { attach(store, p, ws, q)? } else { detach(store, p, ws, q)? }
+    if !preview.plan.conflicts.is_empty() { fail problem(5, "LAYER_CONFLICT", "Resolve the file ownership conflict before changing the source list.") }
+    layer_reply(q, p, ws, store, preview, "layers")?
+}
+
+priv fn layer_reply(q: Request, p: Project, ws: Workspace, store: str, preview: Preview, guide: str)
+    -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let answer = if q.has("--dry-run") {
+        q.check_review(preview.plan.plan_id)?
+        preview.reply(guide)
+    } else { apply_plan(q, p, ws, store, preview)? }
+    answer.warnings = rule_warnings(preview.plan.sources)
+    answer
+}
+
+test "removing a source edits just its TOML table including its subtables" {
+    let config = "format=1\n# project\n[[sources]]\nid='app'\nrepo='app'\n[sources.answers]\nname='stored'\n[[sources]]\nid='docs'\nrepo='docs'\n"
+    let after = without_source(config, "app")?
+    assert !after.contains("stored") && after.contains("id='docs'")
+    let empty = without_source(after, "docs")?
+    assert parse_manifest(empty)?.is_empty()
+}
+
+pub fn check_prune(p: Project, policy: Application) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    for entry in policy.prune { if local_state(p, entry)? != "unchanged" { fail stale() } }
+}

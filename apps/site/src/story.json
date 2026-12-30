@@ -1,0 +1,48 @@
+{
+  "base": {
+    "name": "orders",
+    "version": 1
+  },
+  "local": {
+    "name": "local-orders",
+    "version": 1
+  },
+  "clean": {
+    "name": "local-orders",
+    "version": 2
+  },
+  "stages": {
+    "base": {
+      "name": "orders",
+      "version": 2
+    },
+    "project": {
+      "name": "local-orders",
+      "version": 2
+    },
+    "template": {
+      "name": "orders-api",
+      "version": 2
+    }
+  },
+  "aborted": {
+    "name": "local-orders",
+    "version": 2
+  },
+  "resolved": {
+    "name": "custom-orders",
+    "version": 2
+  },
+  "next": {
+    "name": "custom-orders",
+    "version": 3
+  },
+  "settings": ["host=localhost", "port=8080", "retries=2"],
+  "ci": {
+    "before": 5,
+    "after": 10,
+    "paths": [".gitlab-ci.yml", "afterborn.lock"],
+    "selectedSources": ["ci"],
+    "conflicts": []
+  }
+}

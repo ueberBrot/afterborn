@@ -1,0 +1,122 @@
+namespace afterborn
+
+@derive(std.Json, Eq)
+pub struct Binding { key: str, source: str, answer: str }
+
+pub fn binding(key: str, reference: str) -> Binding fails { Fault } {
+    let parts = reference.split(".")
+    if parts.len() != 2 || !good_id(key) || !good_id(parts[0]) || !good_id(parts[1]) {
+        fail usage("Bind an input to a qualified dependency answer such as app.service_name.")
+    }
+    Binding { key: key.clone(), source: parts[0].clone(), answer: parts[1].clone() }
+}
+
+pub fn bindings(row: toml.Value) -> Vec<Binding> fails { Fault } {
+    let .Some(table) = row.get("bindings") else { return [] }
+    let .Table { entries } = table else { fail invalid_config() }
+    let values: Vec<Binding> = []
+    for entry in entries {
+        let .Str { v } = entry.value else { fail invalid_config() }
+        values.push(binding(entry.key, v)?)
+    }
+    values
+}
+
+pub fn Source.validate_dependencies(source: Source) fails { Fault } {
+    let unique: Set<str> = Set.new()
+    for item in source.depends_on {
+        if !good_id(item) || !unique.insert(item.clone()) { fail invalid_config() }
+    }
+    let keys: Set<str> = Set.new()
+    for b in source.bindings {
+        if !good_id(b.key) || !good_id(b.answer) || !source.depends_on.contains(b.source) ||
+            !keys.insert(b.key.clone()) || lookup_answer(source.answers, b.key).is_some() {
+            fail problem(2, "INVALID_BINDING", "Each bound key needs one declared dependency and no conflicting override.")
+        }
+    }
+}
+
+pub fn order_sources(sources: Vec<Source>) -> Vec<Source> fails { Fault } {
+    let ids: Set<str> = Set.new()
+    for item in sources {
+        if !ids.insert(item.id.clone()) { fail problem(2, "DUPLICATE_SOURCE", "Source ID ${item.id} is already in use.") }
+    }
+    let result: Vec<Source> = []
+    let complete: Set<str> = Set.new()
+    while result.len() < sources.len() {
+        let before = result.len()
+        let edge = ""
+        for item in sources {
+            if complete.contains(item.id) { continue }
+            let ready = true
+            for id in item.depends_on {
+                if !ids.contains(id) { fail problem(2, "UNKNOWN_DEPENDENCY", "${item.id} depends on missing source $id.") }
+                if !complete.contains(id) { ready = false; edge = "${item.id} depends on $id"; break }
+            }
+            if !ready { continue }
+            result.push(item.clone())
+            let _ = complete.insert(item.id.clone())
+            break
+        }
+        if before == result.len() { fail problem(2, "SOURCE_CYCLE", "A dependency cycle blocks this source. $edge. Break the cycle in afterborn.toml.") }
+    }
+    result
+}
+
+pub fn bound_answers(source: Source, pins: Vec<Pin>) -> Vec<Answer> fails { Fault } {
+    let values: Vec<Answer> = []
+    for b in source.bindings {
+        let .Some(other) = previous(pins, b.source) else { fail invalid_config() }
+        let .Some(value) = lookup_answer(other.answers, b.answer) else {
+            fail problem(2, "MISSING_BINDING", "${source.id}.${b.key} needs an available nonsecret answer from ${b.source}.${b.answer}.")
+        }
+        values.push(Answer { key: b.key.clone(), value: value.clone() })
+    }
+    values
+}
+
+pub fn bind_inputs(mut options: RenderOptions, source: Source, pins: Vec<Pin>) fails { Fault } {
+    let values = bound_answers(source, pins)?
+    if values.is_empty() { return }
+    let data = scoped_answers(options.inputs.data, source.id)
+    let file = scoped_answers(options.inputs.file, source.id)
+    for value in values {
+        if lookup_answer(data, value.key).is_some() || lookup_answer(file, value.key).is_some() {
+            fail problem(2, "BOUND_ANSWER", "${source.id}.${value.key} is bound to another source. Update the original answer.")
+        }
+        options.inputs.data.push(Answer { key: "${source.id}.${value.key}", value: value.value.clone() })
+    }
+}
+
+test "dependencies use stable ordering and require a complete acyclic graph" {
+    let a = Source { id: "first", repo: "one", depends_on: ["second"] }
+    let b = Source { id: "second", repo: "two" }
+    let c = Source { id: "third", repo: "three" }
+    let rows = order_sources([a.clone(), b.clone(), c.clone()])?
+    assert rows[0] == b && rows[1] == a && rows[2] == c
+    assert (try order_sources([a.clone()])).is_err()
+    b.depends_on = ["first"]
+    c.depends_on = ["first"]
+    let .Err(fault) = try order_sources([a.clone(), b.clone(), c.clone()]) else { fail invalid_config() }
+    assert fault.code == "SOURCE_CYCLE"
+    assert fault.message.contains("cycle blocks") && fault.message.contains("third depends on first")
+}
+
+test "permuting a dependency chain never changes its order or permits a cycle" {
+    verify.property(seed: 2167, trials: 96) { mut t =>
+        let count = t.pick(10)+2
+        let chain: Vec<Source> = []
+        for number in 0..count {
+            let dependency: Vec<str> = if number == 0 { [] } else { ["layer-${number-1}"] }
+            chain.push(Source { id: "layer-$number", repo: "repo-$number", depends_on: move dependency })
+        }
+        for i in 1..count { chain.swap(i, t.pick(i+1)) }
+        let .Ok(order) = try order_sources(chain) else { return false }
+        if order.len() != count { return false }
+        for i in 0..count {
+            if order[i].id != "layer-$i" { return false }
+        }
+        order[0].depends_on = ["layer-${count-1}"]
+        (try order_sources(order)).is_err()
+    }
+}

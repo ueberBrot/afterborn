@@ -1,0 +1,119 @@
+namespace afterborn
+
+priv fn simulated_workspace() -> Workspace {
+    Workspace { admin: "/git", common: "/git", branch: "refs/heads/main" }
+}
+
+priv fn simulated_update(observed: str) -> Pending {
+    let oid = "0123456789012345678901234567890123456789"
+    Pending { format: 2, id: oid.clone(), branch: simulated_workspace().branch, before: oid.clone(), reviewed: oid.clone(),
+        change: oid.clone(), target_lock: oid.clone(), result_tree: oid.clone(), paths: ["app.txt"], conflicts: ["app.txt"], observed: observed.clone() }
+}
+
+test "a pending conflict reserves space for the observation, tree and changed commit" {
+    for width in [40u64, 64u64] {
+        let op = simulated_update("")
+        op.before = std.text.repeat("a", width)
+        op.result_tree = ""
+        let final = op.clone()
+        final.observed = std.enc.hex_str(std.crypto.sha256("resolution"))
+        final.result_tree = op.before.clone()
+        final.resolution_commit = op.before.clone()
+        let growth = std.json.encode(final).len() - std.json.encode(op).len()
+        op.check_size(16_777_216 - growth)?
+        assert (try op.check_size(16_777_217 - growth)).is_err()
+        final.cli_resolution = true
+        final.check_size(16_777_216)?
+        op.conflicts = []
+        op.result_tree = op.before.clone()
+        op.check_size(16_777_216)?
+    }
+}
+
+priv fn simulate_persist(observed: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ws = simulated_workspace()
+    simulated_update(observed).persist(ws) catch {
+        Fault { .. } => fail std.sys.IoError { kind: .Invalid, path: ws.journal() },
+        _ => ?,
+    }
+}
+
+priv layer JournalCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.create_dir("/git")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+        simulate_persist("")?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true, subsector_tear: true })
+    }
+
+    fn run() fails { std.sys.IoError } {
+        simulate_persist("new")?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let value = std.sys.Fs.read_text(simulated_workspace().journal()) catch {
+            std.Malformed { .. } => return false,
+            std.sys.IoError { .. } => return false,
+        }
+        value == std.json.encode(simulated_update("")) || value == std.json.encode(simulated_update("new"))
+    }
+}
+
+test "journal replacement survives a power loss at every filesystem boundary" {
+    provide { std.sim.SimDisk, std.sys.SimFs, JournalCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() >= 4
+        assert sweep.checks() == (sweep.edges() * 2 + 1) * std.sim.CUT_CRASH_SEEDS
+        assert sweep.passed()
+    }
+}
+
+test "oversized recovery data cannot create or replace a journal" {
+    provide { std.sim.SimDisk, std.sys.SimFs, JournalCuts } {
+        std.sim.CutSweepTarget.setup()?
+        let ws = simulated_workspace()
+        let op = simulated_update("")
+        op.paths = [std.text.repeat("x", 16_777_216)]
+        for existing in [true, false] {
+            if !existing { ws.clear_journal()? }
+            let refused = try { op.persist(ws)?; false } catch {
+                Fault { code: "LOCK_LIMIT", .. } => true,
+                _ => ?,
+            }
+            assert refused
+            if existing { assert std.sys.Fs.read_text(ws.journal())? == std.json.encode(simulated_update("")) }
+            else { assert optional_stat(ws.journal())?.is_none() }
+        }
+    }
+}
+
+test "journal publication propagates a full disk and leaves the prior operation readable" {
+    provide { std.sim.SimDisk, std.sys.SimFs, JournalCuts } {
+        std.sim.CutSweepTarget.setup()?
+        let ws = simulated_workspace()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.sys.Fs.stat(ws.journal())?.len + 1 })
+        let full = try { simulated_update("new").persist(ws)?; false } catch {
+            std.sys.IoError { .. } => true,
+            _ => ?,
+        }
+        assert full
+        assert pending(ws)?.observed == ""
+        assert std.sys.Fs.list(ws.admin)?.len() == 1
+    }
+}
+
+test "an acknowledged journal replacement stays visible after a simulated crash" {
+    for seed in 0u64..std.sim.CUT_CRASH_SEEDS {
+        provide { std.sim.SimDisk, std.sys.SimFs, JournalCuts } {
+            std.sim.CutSweepTarget.setup()?
+            std.sim.CutSweepTarget.run()?
+            std.sim.Disk.crash(seed)
+            let ws = simulated_workspace()
+            assert pending(ws)?.observed == "new"
+            ws.clear_journal()?
+            std.sim.Disk.crash(seed)
+            assert optional_stat(ws.journal())?.is_none()
+        }
+    }
+}

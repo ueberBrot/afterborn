@@ -1,0 +1,158 @@
+namespace afterborn
+
+priv fn task_reply(rows: Vec<TaskReview>) -> Reply {
+    let text = "Task status"
+    for row in rows {
+        text.push("\n  ${row.describe()}")
+        if row.state == "unknown" {
+            text.push("\n    Inspect the output. Record that inspection with task acknowledge --approve ${row.approval}.")
+        }
+    }
+    Reply { text: move text, data: "{\"tasks\":${std.json.encode(rows)}}" }
+}
+
+priv fn post_input(p: Project, pin: Pin, task: TemplateTask) -> str needs { std.sys.Host } fails { Fault } {
+    let name = pin.source.output_path(task.input)
+    managed_path(name)?
+    for file in p.lock.files {
+        if file.path != name || !participants(file).contains(pin.source.id) { continue }
+        for item in tree_records(p.root, p.head)? {
+            if item.path != name || item.mode == "120000" { continue }
+            let text = owned_text(p.root, item.blob)?
+            task_size(text)?
+            return text
+        }
+    }
+    fail problem(5, "TASK_INPUT", "Restore the declared regular input in the committed project before running this report.")
+}
+
+priv fn post_script(p: Project, pin: Pin, task: TemplateTask, offline: bool)
+    -> str needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let source = pin.source.clone()
+    let opts = RenderOptions { root: p.root.clone(), historical: true }
+    if source.renderer == "recipe" {
+        let recipe = recipe_text(p.root, source, opts, pin)?
+        if !blob_matches(recipe, pin.recipe_blob) { fail stale() }
+        return accepted_script(template_doc([], source.renderer, recipe)?, task)?
+    }
+    let lease = repository(p.root, source, offline)?
+    defer lease.release()
+    let files = if source.kind == "git" { load_tree(lease.dir, pin.revision, source.subdir)? }
+        else { historical_snapshot(lease.dir, pin)? }
+    let doc = template_doc(files, source.renderer, "")?
+    lease.verify()?
+    accepted_script(doc, task)?
+}
+
+priv fn accepted_script(doc: toml.Value, task: TemplateTask) -> str fails { Fault } {
+    for script in task_scripts(doc)? {
+        if script.task == task { return script.code.clone() }
+    }
+    fail stale()
+}
+
+priv fn receipt_view(p: Project, receipt: TaskReceipt) -> TaskReview needs { std.sys.Host } fails { Fault } {
+    let view = receipt.view.clone()
+    if !view.revision.is_empty() {
+        if view.head != receipt.head || !git_oid(view.revision) { fail task_recovery() }
+        return view
+    }
+    view.head = receipt.head.clone()
+    let lock = p.lock.clone()
+    if receipt.head != p.head {
+        let baseline = run_git(p.root, ["cat-file", "blob", "${receipt.head}:afterborn.lock"])?
+        if baseline.status == 0 { lock = parse_lock(baseline.text()?)? }
+    }
+    if previous(lock.sources, view.source) is .Some(pin) && operation_id(pin, view.task) == receipt.operation {
+        view.revision = pin.revision.clone()
+    } else { view.revision = "unavailable" }
+    view
+}
+
+priv fn status_or_acknowledge(q: Request, p: Project, dir: str) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let results: Vec<TaskReview> = []
+    let present: Set<str> = Set.new()
+    let selected = q.value("--source")
+    if optional_stat(dir)?.is_some() {
+        private_dir(dir)?
+        let ids: Vec<str> = []
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name.ends_with(".json") { ids.push(entry.name[0..entry.name.len()-5].clone()) }
+        }
+        ids.sort()
+        for id in ids {
+            let .Some(item) = read_receipt(dir, id)? else { continue }
+            let _ = present.insert(id.clone())
+            if !selected.is_empty() && item.view.source != selected { continue }
+            let row = receipt_view(p, item)?
+            if item.view.state == "unknown" {
+                let seal = item.acknowledgement(p.root)
+                if q.word(0) == "acknowledge" && seal == q.value("--approve") {
+                    let updated = item.clone()
+                    row.state = "acknowledged"
+                    if row.revision != "unavailable" { updated.view = row.clone() }
+                    updated.view.state = "acknowledged"
+                    updated.record(dir)?
+                    return task_reply([move row])
+                }
+                row.approval = move seal
+            }
+            results.push(move row)
+        }
+    }
+    if q.word(0) == "acknowledge" { fail missing_approval() }
+    for pin in p.lock.sources {
+        if !selected.is_empty() && pin.source.id != selected { continue }
+        for task in pin.tasks {
+            if task.phase == "post" && !present.contains(operation_id(pin, task)) {
+                results.push(TaskReview { source: pin.source.id.clone(), task: task.clone(), state: "deferred", revision: pin.revision.clone(), head: p.head.clone() })
+            }
+        }
+    }
+    task_reply(results)
+}
+
+pub fn post_command(q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let p = open_project()?
+    let ws = workspace(p)?
+    let dir = task_log(ws)
+    if q.word(0) == "status" { return status_or_acknowledge(q, p, dir)? }
+    let .Some(guard) = std.sys.Fs.try_lock_path("${ws.common}/afterborn.writer")? else { fail busy() }
+    defer guard.release()
+    if q.word(0) == "acknowledge" { return status_or_acknowledge(q, p, dir)? }
+    preflight(p, ws)?
+    let .Some(pin) = previous(p.lock.sources, q.value("--source")) else { fail usage("Unknown task source.") }
+    for task in pin.tasks {
+        if task.phase != "post" || task.id != q.word(1) { continue }
+        let id = operation_id(pin, task)
+        if optional_stat(dir)?.is_some() {
+            private_dir(dir)?
+            if read_receipt(dir, id)? is .Some(earlier) {
+                if earlier.view.state == "unknown" { fail problem(7, "TASK_UNCERTAIN", "Inspect the existing report and run afterborn task status before taking action.") }
+                fail task_recorded()
+            }
+        }
+        let dest = external_output(q.value("--output"), p, ws)?
+        let name = std.path.file_name(dest) catch { _ => fail unsafe_path() }
+        if name != task.output || optional_stat(dest)?.is_some() {
+            fail problem(5, "TASK_OUTPUT", "Choose a new file named ${quote(task.output)} outside this checkout.")
+        }
+        let input = post_input(p, pin, task)?
+        let script = post_script(p, pin, task, q.offline())?
+        let spec = task.clone()
+        spec.input_hash = task_hash(input)
+        let parent = report_parent(dest)?
+        let approval = task_hash("run-v1\0${p.root}\0${p.head}\0$dest\0$parent\0${task_signature(pin, spec)}")
+        let row = TaskReview { source: pin.source.id.clone(), task: move spec, state: "ready",
+            approval: approval.clone(), destination: dest.clone(), revision: pin.revision.clone(), head: p.head.clone() }
+        if q.has("--dry-run") { return task_reply([move row]) }
+        if q.value("--approve") != approval { fail missing_approval() }
+        preflight(p, ws)?
+        if external_output(q.value("--output"), p, ws)? != dest || report_parent(dest)? != parent { fail stale() }
+        private_dir(dir)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(ws.common))?
+        let job = TaskJob { view: move row, input: move input, code: move script }
+        return task_reply([run_report(dir, id, p.head, job, parent)?])
+    }
+    fail usage("Select an accepted post task with task run ID --source SOURCE.")
+}

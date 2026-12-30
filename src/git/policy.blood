@@ -1,0 +1,103 @@
+namespace afterborn
+
+pub fn unsupported_policy() -> Fault {
+    problem(5, "GIT_POLICY", "An attribute override, merge driver or content filter may alter the reviewed result. Inspect local Git policy before applying.")
+}
+
+pub fn check_policy(p: Project, ws: Workspace) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let sparse = run_git(p.root, ["config", "--type=bool", "--get", "core.sparseCheckout"])?
+    if sparse.status != 1 && (sparse.status != 0 || sparse.scalar()? != "false") {
+        fail problem(5, "UNSUPPORTED_INDEX", "Disable sparse checkout before updating, including cone mode.")
+    }
+    for path in ["${ws.common}/info/attributes", "${ws.admin}/info/attributes"] {
+        if optional_stat(path)? is .Some(stat) && (stat.kind != .File || stat.len > 0) { fail unsupported_policy() }
+    }
+    let custom = run_git(p.root, ["config", "--name-only", "--get-regexp",
+        "^(merge\\.(default|.*\\.driver|renames|renamelimit|directoryrenames|renormalize|conflictstyle)|diff\\.(renames|renamelimit|algorithm)|core\\.attributesfile)$"])?
+    if custom.status != 1 { fail unsupported_policy() }
+}
+
+pub fn check_attributes(repo: str, tree: str, names: str) needs { std.sys.Host } fails { Fault } {
+    if names.is_empty() { return }
+    let args: Vec<str> = ["check-attr", "--stdin", "-z"]
+    if !tree.is_empty() { args.push("--source=$tree") }
+    args.push("merge")
+    args.push("filter")
+    args.push("working-tree-encoding")
+    args.push("ident")
+    let data = git_input(repo, move args, names)?
+    let columns = data.split("\0")
+    let i: u64 = 0
+    while i + 2 < columns.len() {
+        let value = columns[i+2].clone()
+        if value != "unspecified" && value != "unset" && !(columns[i+1] == "merge" && (value == "text" || value == "set" || value == "binary")) {
+            fail unsupported_policy()
+        }
+        i += 3
+    }
+    if i + 1 != columns.len() || !columns[i].is_empty() { fail git_failed() }
+}
+
+pub fn filename_key(name: str) -> str fails { Fault } {
+    let key = ""
+    for c in name.chars() {
+        if c >= '\u{300}' && c <= '\u{36f}' || c >= '\u{200b}' && c <= '\u{200f}' ||
+            c >= '\u{202a}' && c <= '\u{202e}' || c == '\u{feff}' { fail unsafe_path() }
+        key.push_char(std.text.fold_char(c))
+    }
+    key
+}
+
+pub fn index_tree_path(mut paths: Map<str, str>, name: str) fails { Fault } {
+    relative_path(name)?
+    let prefix = name.clone()
+    loop {
+        let key = filename_key(prefix)?
+        if paths.lookup(key) is .Some(prev) {
+            if prev != prefix { fail problem(5, "PATH_ALIAS", "These names may collide on disk. Rename ${quote(prev)} or ${quote(prefix)}.") }
+            break
+        }
+        paths.insert(move key, prefix.clone())
+        if !prefix.contains("/") { break }
+        prefix = std.path.parent(prefix) catch { _ => fail unsafe_path() }
+    }
+}
+
+priv fn invalid_tree_path(name: str) -> Fault {
+    let rule = if name.contains(":") { "Use a filename without a colon." }
+        else if name.contains("\\") { "Use a filename without a backslash." }
+        else if name.len() > 4096 { "Shorten the path to at most 4096 bytes." }
+        else if (try filename_key(name)).is_err() { "Remove combining and invisible characters." }
+        else { "Avoid reserved Git names, dot components and names ending in a dot or space." }
+    problem(5, "UNSAFE_PATH", "Rename ${escaped_path(name)} in the project or template. $rule")
+}
+
+pub fn verify_namespace(repo: str, tree: str) needs { std.sys.Host } fails { Fault } {
+    let entries: Vec<Blob> = []
+    let paths: Map<str, str> = Map.new()
+    let names = ""
+    let links = false
+    for row in git(repo, ["ls-tree", "-rz", tree.clone()])?.split("\0") {
+        if row.is_empty() { continue }
+        let tab = row.find("\t") catch { _ => fail git_failed() }
+        let name = row[tab+1..row.len()].clone()
+        index_tree_path(mut paths, name) catch {
+            Fault { code: "UNSAFE_PATH", .. } => fail invalid_tree_path(name),
+            _ => ?,
+        }
+        names.push("$name\0")
+        let meta = row[0..tab].clone().split(" ")
+        if meta.len() != 3 || !git_oid(meta[2]) { fail git_failed() }
+        let bytes: Vec<u8> = []
+        if meta[0] == "120000" {
+            links = true
+            let item = run_git(repo, ["cat-file", "blob", meta[2].clone()])?
+            if item.status != 0 { fail git_failed() }
+            if item.bytes.len() > 4096 { fail problem(5, "UNSAFE_PATH", "Shorten the link target of ${quote(name)} to at most 4096 bytes.") }
+            bytes = item.bytes.clone()
+        }
+        entries.push(Blob { path: move name, mode: meta[0].clone(), bytes: move bytes, origin: "" })
+    }
+    if links { validate_links(entries)? }
+    check_attributes(repo, tree, names)?
+}

@@ -1,0 +1,137 @@
+namespace afterborn
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Diagnostic {
+    code: str,
+    severity: str = "error",
+    message: str,
+    fix: str,
+    project_state: str,
+}
+
+priv fn repair(code: str, message: str) -> str {
+    match code {
+        "CANCELLED" => "Run the command again when you are ready.",
+        "PREVIEW_FILE" => "Run init --dry-run to list the generated files. Pass one listed text path to --show.",
+        "CONFLICT_PARENT" => "Review the file and save any content you need. Commit its removal separately or update through a release that removes it first. Run afterborn plan again.",
+        "AMBIGUOUS_MOVE" => "Review both paths. Move local edits to a separate file and commit it, or split the moves across releases. Run afterborn plan again.",
+        "USAGE" => "Check this command's operands and flags in the command reference.",
+        "PROPOSAL_UNCERTAIN" => "Compare the local branch with the proposed commit using git show-ref. Preserve any unexpected commits.",
+        "PROPOSAL_CHANGED" => "Inspect the existing branch and preserve any work on it. Use a separate checkout to generate a clean proposal.",
+        "PROPOSAL_REVIEW" => "Inspect the required approvals in the plan. Make this update through a reviewed local workflow.",
+        "GIT_UNAVAILABLE" | "GIT_UNSUPPORTED" => "Install a compatible Git on PATH, then run the environment check again.",
+        "GIT_IDENTITY" | "COMMIT_FAILED" => "Check the repository's local author, committer, signing settings and hooks before retrying.",
+        "GIT_FAILED" | "GIT_STOPPED" | "GIT_TIMEOUT" | "INTERRUPTED" =>
+            "Check Git status and the active Afterborn operation before retrying. Verify that Git can read this repository.",
+        "UNSTAGED_EDITS" => "Preserve unrelated edits. Stage only the intended resolution, then continue this operation with afterborn update --continue.",
+        "DIRTY" => "Review your changes. Commit them or set them aside, then generate a fresh plan.",
+        "STALE_PLAN" | "REVISION_REVIEW" => "Save a fresh plan outside the project. Inspect its diff and get approval for that exact plan.",
+        "RECOVERY_REQUIRED" | "RESOLUTION_CHANGED" | "UNRESOLVED" | "OUT_OF_SCOPE" | "LOCK_CHANGED" =>
+            "Inspect the operation and the Git index. Preserve any edits, then follow the recovery guide for this operation.",
+        "NOT_PENDING" | "BUSY" => "Inspect the active worktree. Wait for other Git operations to finish before trying again.",
+        "NOT_A_PROJECT" | "NO_BASE" => "Open a generated project. For an existing repository, review adoption from a known historical baseline.",
+        "REMOTE_UNAVAILABLE" | "INVALID_REMOTE" => "Verify the clone URL and the host's credential helper or SSH key outside Afterborn. Keep secrets out of URLs.",
+        "OFFLINE_MISS" => "Review the configured source, then refresh it from an authorized online session.",
+        "SOURCE_UNAVAILABLE" | "OBJECT_UNAVAILABLE" | "BASE_UNAVAILABLE" | "UNKNOWN_REF" =>
+            "Check the selected source and revision. Restore missing historical objects before planning again.",
+        "INVALID_CONFIG" | "UNKNOWN_KEY" | "INVALID_POLICY" | "INVALID_BINDING" | "OVERLAPPING_PATH" | "OVERLAPPING_KEYS" =>
+            "Check afterborn.toml for duplicate claims, misspelled settings and missing source IDs. Give each file or key one owner.",
+        "BOUND_ANSWER" => "Change the answer on its upstream source, or remove the binding in afterborn.toml before overriding it.",
+        "MIGRATION_BASE" => "Apply the last versioned template or recipe without migrations first. Run afterborn guide migrations for Git, directory and recipe steps.",
+        "INVALID_MIGRATION" | "MIGRATION_HISTORY" | "MIGRATION_COLLISION" | "REVERSE_MIGRATION" =>
+            "Compare versions and migration IDs with list --json and template inspect SOURCE --json. Run afterborn guide migrations.",
+        "UNSUPPORTED_TEMPLATE" | "RENDERER_UNAVAILABLE" =>
+            "Run afterborn template inspect SOURCE and afterborn guide compatibility. Convert unsupported features to native syntax or use --renderer plain for a literal copy.",
+        "PREPARATION_REQUIRED" | "TASK_APPROVAL" | "TASK_REVIEW" =>
+            "Inspect the script and task hashes. Use afterborn guide tasks to prepare the output and review a fresh preview.",
+        "TASK_FAILED" if message == RECORDED_REPORT_FAILURE =>
+            "Run afterborn task status to inspect the failed report. Correct the script or input in a new template revision.",
+        "INVALID_TASK" | "TASK_FAILED" | "TASK_INPUT" | "TASK_OUTPUT" | "TASK_COLLISION" =>
+            "Inspect the declared input and output, runtime and size limits with afterborn guide tasks.",
+        "TASK_RECORDED" | "TASK_UNCERTAIN" =>
+            "Run afterborn task status. Inspect the destination and acknowledge an uncertain report only after reconciling it.",
+        "ANSWER_CYCLE" => "Remove the circular references between question defaults and conditions in the template.",
+        "MISSING_ANSWER" | "INVALID_ANSWER" | "BASE_ANSWERS" =>
+            "Inspect the template questions and supply the named nonsecret answers with --data or --data-file.",
+        "HIDDEN_ANSWER" | "SECRET_DEFAULT" => "Remove the hidden value from project inputs and generated files. Configure secrets only at runtime.",
+        "INVALID_TEMPLATE" | "UNKNOWN_VARIABLE" | "TEMPLATE_TEST_FAILED" | "BINARY_TEMPLATE" | "AMBIGUOUS_RENDERER" =>
+            "Inspect the template's declarations, markers and text files. Run the template cases after correcting the source.",
+        "UNSAFE_PATH" if message == CURRENT_DESTINATION =>
+            "Run from the parent directory and name the destination. For example, if you ran afterborn init ../starter . inside orders, run afterborn init ./starter ./orders from its parent.",
+        "UNSAFE_PATH" | "PATH_ALIAS" | "CONTROL_COLLISION" | "RECIPE_COLLISION" =>
+            "Use distinct project-relative paths. Exclude or rename reserved entries and keep link targets within the generated tree.",
+        "PROJECT_OWNED" | "UNTRACKED_COLLISION" | "DESTINATION_EXISTS" =>
+            "Keep the existing file safe. Choose a different destination or explicitly review its ownership.",
+        "IO_ERROR" => "Verify free disk space and read/write permissions for this project and the temporary directory.",
+        "MCP_SCOPE" | "MCP_APPROVAL" => "Ask the host to review the workspace and start a session with the required exact grant.",
+        "MCP_TRANSPORT" => "Start afterborn mcp with a stdio client. Send one bounded JSON-RPC message per line.",
+        _ => if message.contains(". ") { std.text.splitn(message, ". ", 2)[1].clone() }
+             else { "Inspect the relevant command options and correct the named input before retrying." },
+    }
+}
+
+priv fn stale_preview(code: str, command: str) -> bool {
+    code == "STALE_PLAN" && (command == "init" || command == "add" || command == "adopt")
+}
+
+pub fn diagnostic(r: Reply, command: str) -> Diagnostic {
+    if stale_preview(r.code, command) {
+        let field = if command == "init" { "reviewId" } else { "planId" }
+        let prompted = if command == "adopt" { "" }
+            else { " Omit --ask. Supply any prompted answers with --data or --data-file." }
+        return Diagnostic { code: r.code.clone(), message: "The current preview differs from the one you reviewed.",
+            fix: "Repeat afterborn $command with the original inputs and --dry-run --json, without --review or --yes.$prompted Review the changes before passing the new result.$field to --review.",
+            project_state: "unchanged" }
+    }
+    let inspect = r.code == "TASK_UNCERTAIN" || command == "task" && r.status == 1 || r.code == "MCP_TRANSPORT" || command == "mcp" && (r.status == 1 || r.status == 6) ||
+        r.code == "RECOVERY_REQUIRED" || r.code == "BUSY" || r.code == "RESOLUTION_CHANGED" ||
+        r.code == "INTERRUPTED" || r.code == "DESTINATION_CHANGED" || r.code == "PUBLISH_RACE" ||
+        (command == "update" || command == "init" || command == "adopt" || command == "add" || command == "remove" || command == "propose") &&
+        (r.status == 1 || r.status == 6 || r.status == 7 || r.status == 130 && r.code != "CANCELLED") ||
+        r.code == "LOCK_CHANGED" || r.code == "UNRESOLVED" || r.code == "UNSTAGED_EDITS" || r.code == "OUT_OF_SCOPE"
+    Diagnostic { code: r.code.clone(), message: r.text.clone(), fix: repair(r.code, r.text),
+        project_state: if inspect { "inspect" } else { "unchanged" } }
+}
+
+pub fn human_error(r: Reply, command: str) -> str {
+    if r.code == "CANCELLED" { return "Cancelled. ${r.text}" }
+    let info = diagnostic(r, command)
+    let text = "${info.code} — ${info.message}"
+    if !info.message.ends_with(info.fix) { text.push("\n  Fix  ${info.fix}") }
+    if info.project_state == "inspect" { text.push("\n  Check the project state before retrying.") }
+    else { text.push("\n  No project files changed.") }
+    let actions = r.next_actions(command)
+    if !actions.is_empty() {
+        let args: Vec<str> = []
+        for arg in actions[0].argv { if arg != "--json" { args.push(arg.clone()) } }
+        text.push("\n  ${std.text.join(args, " ")}")
+    }
+    text
+}
+
+test "recovery, lost responses and input declaration errors have specific remedies" {
+    let transport = diagnostic(failure(mcp_transport()), "mcp")
+    assert transport.project_state == "inspect"
+    assert repair("UNSTAGED_EDITS", "").contains("--continue")
+    assert !repair("ANSWER_CYCLE", "").contains("--data")
+    assert repair("BOUND_ANSWER", "").contains("upstream")
+}
+
+test "stale reviews point to the ID in the matching preview" {
+    let reply = failure(stale())
+    for command in ["init", "add", "adopt"] {
+        let field = if command == "init" { "result.reviewId" } else { "result.planId" }
+        let human = human_error(reply, command)
+        assert human.contains("--dry-run") && human.contains(field) && !human.contains("saved plan")
+        assert diagnostic(reply, command).fix.contains(field)
+        assert human.contains("Omit --ask") == (command != "adopt")
+        assert human.contains("--data or --data-file") == (command != "adopt")
+        assert reply.next_actions(command)[0].argv == ["afterborn", "help", command.clone(), "--json"]
+    }
+    for command in ["update", "propose"] {
+        assert diagnostic(reply, command).fix.contains("Save a fresh plan")
+        let topic = if command == "update" { "update" } else { "proposals" }
+        assert reply.next_actions(command)[0].argv == ["afterborn", "guide", topic.clone(), "--json"]
+    }
+}

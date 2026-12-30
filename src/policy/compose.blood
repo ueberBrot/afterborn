@@ -1,0 +1,195 @@
+namespace afterborn
+
+pub fn layer_files(files: Vec<Record>, id: str) -> Vec<Record> {
+    let raw: Vec<Record> = []
+    for file in files {
+        if file.parts.is_empty() {
+            if file.owner == id {
+                let record = file.clone()
+                record.strategy = "three-way"
+                record.introduced = []
+                raw.push(move record)
+            }
+        } else {
+            for part in file.parts {
+                if part.owner == id {
+                    raw.push(Record { path: file.path.clone(), mode: file.mode.clone(), owner: id.clone(),
+                        origin: part.origin.clone(), rules: part.rules.clone(), blob: part.blob.clone() })
+                }
+            }
+        }
+    }
+    raw.sort_by() { a, b => a.path.cmp(b.path) }
+    raw
+}
+
+pub fn participants(entry: Record) -> Vec<str> {
+    if entry.parts.is_empty() { return [entry.owner.clone()] }
+    [part.owner.clone() for part in entry.parts]
+}
+
+pub fn check_structured_size(size: u64) fails { Fault } {
+    if size > 2_097_152 { fail problem(5, "STRUCTURED_LIMIT", "Keep each structured input and its merged output at or below 2 MiB.") }
+}
+
+pub fn owned_text(store: str, oid: str) -> str needs { std.sys.Host } fails { Fault } {
+    let size = std.num.parse_u64(git(store, ["cat-file", "-s", oid.clone()])?) catch { _ => fail invalid_policy() }
+    check_structured_size(size)?
+    let response = run_git(store, ["cat-file", "blob", oid.clone()])?
+    if response.status != 0 { fail base_unavailable() }
+    let text = std.text.from_utf8(response.bytes) catch { _ => fail invalid_policy() }
+    if text.contains("\0") { fail invalid_policy() }
+    text
+}
+
+priv fn combine(store: str, inputs: Vec<Record>, declarations: Vec<Ownership>, legacy_lists: bool) -> Record
+    needs { std.sys.Host } fails { Fault } {
+    let result = inputs[0].clone()
+    let path = result.path.clone()
+    let seen: Set<str> = Set.new()
+    let combined = ""
+    for file in inputs {
+        let selected: Option<Ownership> = .None
+        for claim in declarations {
+            if claim.source == file.owner { selected = .Some(claim.clone()); break }
+        }
+        if selected.is_none() || file.mode != result.mode || !seen.insert(file.owner.clone()) {
+            fail problem(5, "OVERLAPPING_PATH", "Assign disjoint keys or blocks to every contributor to ${quote(path)}.")
+        }
+        let .Some(rule) = selected else { fail invalid_policy() }
+        result.strategy = rule.strategy.clone()
+        if structured(rule.strategy) {
+            if result.mode == "120000" { fail invalid_policy() }
+            let next = owned_text(store, file.blob)?
+            if legacy_lists && rule.strategy == "append-unique" && result.parts.is_empty() { combined = next.clone() }
+            else { combined = combine_text(rule, combined, next, result.parts.is_empty())? }
+            check_structured_size(combined.len())?
+        }
+        if inputs.len() > 1 || !legacy_lists && rule.strategy == "append-unique" && !blob_matches(combined, file.blob) {
+            result.parts.push(Contribution { owner: file.owner.clone(), origin: file.origin.clone(),
+                rules: file.rules.clone(), blob: file.blob.clone() })
+        }
+    }
+    for rule in declarations {
+        if !seen.contains(rule.source) { reject_foreign_content(rule, combined)? }
+    }
+    if result.strategy == "managed-block" { validate_blocks(combined, declarations)? }
+    if !result.parts.is_empty() {
+        result.blob = blob_id(store, combined)?
+    }
+    result
+}
+
+pub fn compose(store: str, records: Vec<Record>, owners: Vec<Ownership>, legacy_lists: bool = false) -> Vec<Record>
+    needs { std.sys.Host } fails { Fault } {
+    if owners.is_empty() { ensure_distinct(records)?; return records.clone() }
+    let claims: Map<str, Vec<Ownership>> = Map.new()
+    for rule in owners { claims.push_entry(rule.path.clone(), rule.clone()) }
+    let groups: Map<str, Vec<Record>> = Map.new()
+    for entry in records {
+        if claims.contains(entry.path) { groups.push_entry(entry.path.clone(), entry.clone()) }
+    }
+    let ready: Vec<Record> = []
+    for file in records {
+        if claims.lookup(file.path) is .Some(declared) {
+            if groups.remove(file.path) is .Some(group) { ready.push(combine(store, group, declared, legacy_lists)?) }
+        } else { ready.push(file.clone()) }
+    }
+    ensure_distinct(ready)?
+    ready
+}
+
+pub fn check_output_paths(files: Vec<Record>, pins: Vec<Pin>, owners: Vec<Ownership>) fails { Fault } {
+    let pending: Map<str, Record> = Map.new()
+    for pin in pins {
+        for task in pin.tasks {
+            if task.phase != "prepare" || !task.output_blob.is_empty() { continue }
+            let path = pin.source.output_path(task.output)
+            managed_path(path)?
+            let rules = owners_for(owners, path)
+            let shared = false
+            if !rules.is_empty() {
+                let declared = false
+                for rule in rules {
+                    if rule.source == pin.source.id { declared = true; shared = structured(rule.strategy); break }
+                }
+                if !declared { fail problem(5, "OVERLAPPING_PATH", "Declare an owner for ${quote(path)} from ${quote(pin.source.id)} or choose a separate destination.") }
+            }
+            if pending.contains(path) && !shared { fail problem(5, "OVERLAPPING_PATH", "Choose separate task outputs or declare shared ownership of ${quote(path)}.") }
+            pending.insert(path.clone(), Record { path: move path, owner: pin.source.id.clone(), mode: "100644", origin: "", blob: "" })
+        }
+    }
+    if pending.is_empty() { return recipe_collisions(files, pins)? }
+    for file in files {
+        if !pending.contains(file.path) || file.mode != "100644" { continue }
+        let rules = owners_for(owners, file.path)
+        if rules.is_empty() || !structured(rules[0].strategy) { continue }
+        let sources = [rule.source.clone() for rule in rules]
+        for source in participants(file) {
+            if !sources.contains(source) { fail problem(5, "OVERLAPPING_PATH", "Declare an owner for ${quote(file.path)} from ${quote(source)} or choose a separate destination.") }
+        }
+        let _ = pending.remove(file.path)
+    }
+    let paths = files.clone()
+    for (_, output) in pending.entries() { paths.push(output.clone()) }
+    recipe_collisions(paths, pins)?
+}
+
+pub fn assemble(store: str, config: str, pins: Vec<Pin>, records: Vec<Record>, seeded: Vec<str>) -> Lock
+    needs { std.sys.Host } fails { Fault } {
+    let declared = manifest(config)?
+    if declared.sources != [pin.source.clone() for pin in pins] { fail invalid_config() }
+    let files = compose(store, records, declared.owners)?
+    check_output_paths(files, pins, declared.owners)?
+    let created = seeded.clone()
+    for entry in files {
+        if entry.strategy == "create-only" && !created.contains(entry.path) { created.push(entry.path.clone()) }
+    }
+    Lock { manifest: manifest_id(store, declared)?, pristine_tree: write_index(store, files)?,
+        sources: pins.clone(), files: move files, owners: declared.owners.clone(), seeded: move created }
+}
+
+pub fn pristine_inputs(lock: Lock) -> Vec<Record> {
+    let inputs: Vec<Record> = []
+    for entry in lock.files {
+        if entry.parts.is_empty() { inputs.push(entry.clone()); continue }
+        for part in entry.parts {
+            inputs.push(Record { path: entry.path.clone(), origin: part.origin.clone(), blob: part.blob.clone(),
+                owner: part.owner.clone(), mode: entry.mode.clone(), rules: part.rules.clone() })
+        }
+    }
+    inputs
+}
+
+pub fn part_records(lock: Lock) -> Vec<Record> {
+    let parts: Vec<Record> = []
+    for file in lock.files {
+        for part in file.parts {
+            parts.push(Record { owner: part.owner.clone(), origin: part.origin.clone(), mode: "100644",
+                blob: part.blob.clone(), path: "part-${parts.len()}" })
+        }
+    }
+    parts
+}
+
+priv fn same_inventory(mut combined: Vec<Record>, lock: Lock) -> bool {
+    if combined.len() != lock.files.len() { return false }
+    for i in 0..combined.len() {
+        if combined[i].strategy == "append-unique" { combined[i].introduced = lock.files[i].introduced.clone() }
+    }
+    combined == lock.files
+}
+
+pub fn verify_shared(store: str, lock: Lock) needs { std.sys.Host } fails { Fault } {
+    if lock.owners.is_empty() { return }
+    let inputs = pristine_inputs(lock)
+    let combined = compose(store, inputs, lock.owners)?
+    if same_inventory(mut combined, lock) { return }
+    for rule in lock.owners {
+        if rule.strategy != "append-unique" { continue }
+        let legacy = compose(store, inputs, lock.owners, true)?
+        if same_inventory(mut legacy, lock) { return }
+        break
+    }
+    fail invalid_lock()
+}

@@ -1,0 +1,224 @@
+namespace afterborn
+
+pub const TEMPLATE_FILE: str = "afterborn.template.toml"
+
+pub struct RenderOptions {
+    root: str = "",
+    collect: str = "",
+    pristine: str = "",
+    recipe: str = "",
+    inputs: Overrides = Overrides {},
+    previous: Vec<Answer> = [],
+    base: Option<Pin> = .None,
+    historical: bool = false,
+    rebind: bool = false,
+    locked_rules: Map<str, Record> = Map.new(),
+}
+
+pub fn RenderOptions.replays_revision(options: RenderOptions, pin: Pin) -> bool {
+    let .Some(old) = options.base else { return options.historical }
+    let scope = pin.source.clone()
+    scope.selector = old.source.selector.clone()
+    old.revision == pin.revision && old.source == scope
+}
+
+pub fn RenderOptions.recover_rules(mut options: RenderOptions, lock: Lock, pin: Pin) {
+    if pin.source.renderer != "native" { return }
+    for rule in pin.rules {
+        if rule.matched == 0 || rule.kind != "replace" && rule.kind != "rename" { continue }
+        for record in layer_files(lock.files, pin.source.id) {
+            if !record.rules.is_empty() { options.locked_rules.insert(record.origin.clone(), record.clone()) }
+        }
+        break
+    }
+}
+
+pub fn init_options(q: Request, s: Source) -> RenderOptions needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let recipe = if q.has("--recipe") { read_text(q.value("--recipe"))? } else { "" }
+    if s.renderer == "recipe" && recipe.is_empty() { fail invalid_template() }
+    RenderOptions { recipe: move recipe, inputs: overrides(q, [s.id.clone()])? }
+}
+
+pub fn recipe_text(store: str, s: Source, opts: RenderOptions, target: Pin) -> str
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if s.renderer != "recipe" { return "" }
+    if !opts.recipe.is_empty() { return opts.recipe.clone() }
+    if opts.historical {
+        if !git_oid(target.recipe_blob) { fail base_unavailable() }
+        let old = run_git(store, ["cat-file", "blob", target.recipe_blob.clone()])?
+        if old.status != 0 { fail base_unavailable() }
+        return old.text()?
+    }
+    let file = "${opts.root}/${s.recipe}"
+    let parent = std.path.parent(file) catch { _ => fail unsafe_path() }
+    if std.sys.Fs.resolve(parent)? != parent { fail unsafe_path() }
+    let committed = run_git(opts.root, ["cat-file", "blob", "HEAD:${s.recipe}"])?
+    if committed.status != 0 { fail problem(5, "RECIPE_NOT_TRACKED", "Commit the project recipe before reviewing its effects.") }
+    let text = committed.text()?
+    if control_text(file)? != std.text.replace(text, "\r\n", "\n") {
+        fail problem(5, "RECIPE_CHANGED", "Commit the recipe before planning an update.")
+    }
+    text
+}
+
+pub fn renderer(files: Vec<Blob>, selected: str) -> str fails { Fault } {
+    if selected != "auto" { return selected.clone() }
+    let detected = ""
+    for file in files {
+        let marker = match file.path {
+            "afterborn.template.toml" => "native",
+            "cookiecutter.json" => "cookiecutter",
+            "copier.yml" | "copier.yaml" => "copier",
+            _ => continue,
+        }
+        if !detected.is_empty() {
+            fail problem(2, "AMBIGUOUS_RENDERER", "Multiple templates detected. Select one with --renderer, or use plain for a literal tree.")
+        }
+        detected = marker.clone()
+    }
+    if detected.is_empty() { "plain" } else { detected }
+}
+
+pub fn template_doc(files: Vec<Blob>, mode: str, recipe: str) -> toml.Value fails { Fault } {
+    let text = recipe.clone()
+    if mode == "native" {
+        for file in files {
+            if file.path == TEMPLATE_FILE { text = text_input(file)?; break }
+        }
+        if text.is_empty() { fail problem(2, "TEMPLATE_MISSING", "Select a directory containing afterborn.template.toml.") }
+    } else if mode == "plain" { text = "format = 1" }
+    else if mode != "recipe" { fail problem(2, "RENDERER_UNAVAILABLE", "This template needs a compatible renderer. Select plain to copy it literally.") }
+    if text.len() > 1_048_576 { fail expansion_limit() }
+    let doc = toml.parse(text) catch { _ => fail invalid_template() }
+    allow_keys(doc, "format name description version migrations tasks questions exclude include replace rename tests")?
+    if doc.get_int("format") != .Some(1) { fail invalid_template() }
+    doc
+}
+
+priv fn expand_native(mut file: Blob, output: RuleOutput, scope: Context, mut budget: Budget) fails { Fault } {
+    if file.path.ends_with(".ab") {
+        file.path = file.path[0..file.path.len()-3].clone()
+        let raw = text_input(file)?
+        file.bytes = std.bytes.of_str(expand_text(raw, scope, mut budget, output.literal)?)
+    }
+    if file.path.contains("{{") || file.path.contains("{%") {
+        let at = std.num.min(output.prefix, file.path.len())
+        let suffix = file.path[at..file.path.len()].clone()
+        if suffix.contains("{{") || suffix.contains("{%") {
+            file.path = "${file.path[0..at]}${expand_text(suffix, scope, mut budget)?}"
+        }
+    }
+}
+
+priv fn matches_render(file: Blob, pin: Pin, record: Record) -> bool {
+    pin.source.output_path(migrate_path(file.path, pin.migrations)) == record.path && blob_matches(file.bytes, record.blob)
+}
+
+priv fn render_native(mut file: Blob, output: RuleOutput, scope: Context, mut budget: Budget,
+    pin: Pin, locked: Option<Record>) fails { Fault } {
+    if locked is .Some(record) && (!output.literal.is_empty() || output.prefix > 0) {
+        let candidate = file.clone()
+        let trial = budget
+        if (try expand_native(mut candidate, output, scope, mut trial)).is_ok() && matches_render(candidate, pin, record) {
+            file = move candidate
+            budget = trial
+            return
+        }
+        expand_native(mut file, RuleOutput {}, scope, mut budget) catch { _ => fail base_unavailable() }
+        if !matches_render(file, pin, record) { fail base_unavailable() }
+        return
+    }
+    expand_native(mut file, output, scope, mut budget)?
+}
+
+pub fn render_files(files: Vec<Blob>, doc: toml.Value, mut pin: Pin, options: RenderOptions)
+    -> Vec<Blob> needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    if options.base is .Some(prior) { inherit_version(prior, mut pin) }
+    define_migrations(doc, mut pin)?
+    let steps = if options.base is .Some(old) { migrations_between(old, pin)? } else { [] }
+    let questions = question_set(doc)?
+    let saved_answers = migrate_answers(options.previous, steps, questions, pin.template_version)?
+    let budget = Budget {}
+    let resolved = resolve_answers(pin.source, questions, saved_answers, options.inputs, mut budget)?
+    pin.answers = resolved.answers.clone()
+    let native = pin.source.renderer == "native"
+    let replay = options.replays_revision(pin) && (if options.base is .Some(old) { old.answers == pin.answers } else { true })
+    let rules = compile_rules(doc)?
+    let ready: Vec<Blob> = []
+    let remaining: u64 = 268_435_456
+    for original in files {
+        if native && original.path == TEMPLATE_FILE { continue }
+        let file = original.clone()
+        let output = RuleOutput {}
+        if !apply_rules(mut file, mut rules, resolved.context, mut budget, mut output)? { continue }
+        if native {
+            let locked: Option<Record> = if replay { options.locked_rules.lookup(original.origin) } else { .None }
+            render_native(mut file, output, resolved.context, mut budget, pin, locked)?
+        }
+        if !pin.migrations.is_empty() { file.path = migrate_path(file.path, pin.migrations) }
+        relative_path(file.path)?
+        if file.bytes.len() > remaining { fail expansion_limit() }
+        remaining -= file.bytes.len()
+        ready.push(move file)
+    }
+    ready.sort_by() { a, b => a.path.cmp(b.path) }
+    pin.rules = [rule.report.clone() for rule in rules]
+    validate_links(ready)?
+    ready
+}
+
+pub fn snapshot_revision(files: Vec<Blob>) -> str {
+    let digest = std.crypto.Sha256.new()
+    for file in files {
+        digest.update("${file.mode}\0${file.path}\0${file.bytes.len()}\0")
+        digest.update(file.bytes)
+    }
+    std.enc.hex_str(digest.finish())
+}
+
+pub fn rule_warnings(pins: Vec<Pin>) -> Vec<Warning> {
+    let result: Vec<Warning> = []
+    for pin in pins {
+        for rule in pin.rules {
+            if rule.matched == 0 {
+                result.push(Warning { code: "RULE_NO_MATCH",
+                    message: "${pin.source.id} rule ${rule.position} (${rule.kind}) matched no files." })
+            }
+        }
+    }
+    result
+}
+
+pub fn recipe_collisions(records: Vec<Record>, pins: Vec<Pin>) fails { Fault } {
+    let all = records.clone()
+    for pin in pins {
+        if pin.source.recipe.is_empty() { continue }
+        all.push(Record { mode: "100644", path: pin.source.recipe.clone(), owner: "", origin: "", blob: "" })
+    }
+    ensure_distinct(all)?
+}
+
+test "legacy path replay restores the file budget and verifies both path and blob" {
+    let pin = Pin { source: Source { id: "app", repo: "repo", dest: "pkg" }, revision: "old", label: "main" }
+    let ctx = Context {}
+    ctx.values.insert("enabled", .Bool { value: false })
+    let prefix = "out/{% if enabled %}"
+    let output = RuleOutput { prefix: prefix.len() }
+    let original = Blob { path: "$prefix/{% endif %}name.ab", origin: "src/{% endif %}name.ab",
+        mode: "100644", bytes: std.bytes.of_str("ok") }
+    let record = Record { owner: "app", origin: original.origin.clone(), path: "pkg/out/name",
+        mode: "100644", blob: blob_digest("ok", 40) }
+    let budget = Budget { steps: 4, remaining: 10 }
+    let file = original.clone()
+    render_native(mut file, output, ctx, mut budget, pin, .Some(record.clone()))?
+    assert file.path == "out/name"
+    assert budget.steps == 0 && budget.remaining == 0
+    for wrong_path in [true, false] {
+        let wrong = record.clone()
+        if wrong_path { wrong.path = "pkg/other" } else { wrong.blob = blob_digest("wrong", 40) }
+        let trial = original.clone()
+        let available = Budget {}
+        let .Err(err) = try render_native(mut trial, output, ctx, mut available, pin, .Some(wrong)) else { fail invalid_template() }
+        assert err.code == "BASE_UNAVAILABLE"
+    }
+}

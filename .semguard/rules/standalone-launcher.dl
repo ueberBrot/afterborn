@@ -1,0 +1,9 @@
+launcher(File) :- ts:import(File, _, _, _, _), startsWith(File, "packages/afterborn/src/").
+launcher(File) :- ts:reexport(File, _, _, _), startsWith(File, "packages/afterborn/src/").
+dependency(File, Target, Line) :- launcher(File), ts:import(File, _, Target, _, Line).
+dependency(File, Target, 1) :- launcher(File), ts:reexport(File, _, Target, _).
+found(File, Target, Line) :-
+  dependency(File, Target, Line),
+  notStartsWith(Target, "packages/afterborn/src/"),
+  notStartsWith(Target, "node:").
+found(File, Target, Line)

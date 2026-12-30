@@ -1,0 +1,34 @@
+{
+  "name": "@ueberbrot/afterborn",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Create a project from a Git repository and merge template updates with the Afterborn CLI.",
+  "homepage": "https://github.com/ueberBrot/afterborn#readme",
+  "license": "ISC",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ueberBrot/afterborn.git",
+    "directory": "packages/afterborn"
+  },
+  "bin": {
+    "afterborn": "./dist/command.js"
+  },
+  "files": [
+    "dist/command.js",
+    "schemas/v1.json",
+    "LICENSE"
+  ],
+  "type": "module",
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "vite-plus": "1.12.0"
+  },
+  "optionalDependencies": {
+    "@ueberbrot/afterborn-darwin-arm64": "workspace:*",
+    "@ueberbrot/afterborn-linux-arm64": "workspace:*",
+    "@ueberbrot/afterborn-linux-x64": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22.14.0"
+  }
+}

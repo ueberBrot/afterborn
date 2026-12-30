@@ -1,0 +1,115 @@
+const EXPOSE_INCOMING: Bool;
+const IGNORE_LEASES: Bool;
+
+struct Cache {
+    current: Nat,
+    incoming: Bool,
+    readers: Nat,
+    retained: Bool,
+    partial: Bool,
+}
+
+impl Cache {
+    action init() -> Cache {
+        Cache { current: 1, incoming: false, readers: 0, retained: true, partial: false, }
+    }
+
+    action acquire(self) -> Cache {
+        require self.current == 1 && self.readers < 2;
+        Self {
+            ..self,
+            readers: self.readers + 1,
+        }
+    }
+
+    action release(self) -> Cache {
+        require self.readers > 0;
+        Self {
+            ..self,
+            readers: self.readers - 1,
+        }
+    }
+
+    action fill(self) -> Cache {
+        require self.current == 1 && !self.incoming;
+        Self {
+            ..self,
+            incoming: true,
+            partial: EXPOSE_INCOMING,
+        }
+    }
+
+    action fail(self) -> Cache {
+        require self.incoming;
+        Self {
+            ..self,
+            incoming: false,
+            partial: false,
+        }
+    }
+
+    action publish(self) -> Cache {
+        require self.incoming;
+        Self {
+            ..self,
+            current: 2,
+            incoming: false,
+            partial: false,
+        }
+    }
+
+    action prune(self) -> Cache {
+        require self.current == 2 && self.retained && (self.readers == 0 || IGNORE_LEASES);
+        Self {
+            ..self,
+            retained: false,
+        }
+    }
+
+    action inspect(self) -> Cache {
+        self
+    }
+
+    action next(self) -> Cache {
+        any {
+            self.acquire(),
+            self.release(),
+            self.fill(),
+            self.fail(),
+            self.publish(),
+            self.prune(),
+            self.inspect(),
+        }
+    }
+
+    fn published_only(self) -> Bool {
+        !self.partial && (self.incoming ==> self.current == 1)
+    }
+
+    fn active_copies_survive(self) -> Bool {
+        (self.current == 1 || self.readers > 0) ==> self.retained
+    }
+}
+
+model cache {
+    const EXPOSE_INCOMING = false;
+    const IGNORE_LEASES = false;
+    init = Cache::init;
+    next = Cache::next;
+    invariants = [
+        Cache::published_only,
+        Cache::active_copies_survive,
+    ];
+}
+
+model partial_fill {
+    ..cache;
+    const EXPOSE_INCOMING = true;
+    expect = invariant(Cache::published_only);
+}
+
+model evict_reader {
+    ..cache;
+    const IGNORE_LEASES = true;
+    expect = invariant(Cache::active_copies_survive);
+}

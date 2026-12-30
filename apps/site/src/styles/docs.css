@@ -1,0 +1,106 @@
+@import "./tokens.css";
+
+:root {
+  --sl-font: var(--body);
+  --sl-font-mono: var(--mono);
+  --sl-content-width: 44rem;
+  --sl-text-body: 1.1rem;
+  --sl-text-code: var(--code-size);
+  --sl-line-height: 1.65;
+}
+@media screen {
+  :root {
+    --sl-color-white: var(--ink);
+    --sl-color-gray-1: #ebded3;
+    --sl-color-gray-2: var(--text);
+    --sl-color-gray-3: var(--muted);
+    --sl-color-gray-4: #997e79;
+    --sl-color-gray-5: #49373c;
+    --sl-color-gray-6: #251a20;
+    --sl-color-black: var(--night);
+    --sl-color-bg-nav: #100d10;
+    --sl-color-bg-sidebar: var(--night);
+    --sl-color-hairline: var(--edge);
+    --sl-color-hairline-light: var(--edge);
+    --sl-color-accent-low: #411d24;
+    --sl-color-accent: #fc8b7f;
+    --sl-color-accent-high: #ffc1a7;
+    --sl-color-text-accent: var(--amber);
+    --sl-color-text: var(--text);
+  }
+}
+@media print {
+  :root {
+    color-scheme: light;
+    --ink: var(--sl-color-white);
+    --edge: var(--sl-color-gray-5);
+    --surface: transparent;
+  }
+  .sl-markdown-content .expressive-code pre :is(code, span) {
+    color: var(--sl-color-white);
+  }
+}
+.sl-markdown-content :is(h2, h3),
+h1#_top {
+  font-family: var(--display);
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+h1#_top {
+  font-size: clamp(2.5rem, 2rem + 2.35vw, 4rem);
+  line-height: 1.08;
+}
+.sl-markdown-content h2 {
+  font-size: clamp(1.75rem, 1.55rem + 1vw, 2.3rem);
+}
+.sl-markdown-content h3 {
+  font-size: 1.5rem;
+}
+.sl-markdown-content :not(pre) > code {
+  border-radius: 0.23rem;
+  overflow-wrap: anywhere;
+}
+.sl-markdown-content table {
+  font-size: 1rem;
+}
+.sl-markdown-content table td {
+  vertical-align: top;
+}
+.sl-markdown-content td:first-child {
+  min-width: min(13rem, 35vw);
+}
+.sl-markdown-content th,
+.header .source-link {
+  color: var(--sl-color-white);
+}
+.sl-markdown-content a {
+  text-underline-offset: 0.22em;
+}
+.sl-markdown-content .expressive-code pre {
+  border-color: var(--edge);
+}
+a[aria-current="page"] {
+  font-weight: 600;
+}
+@media (width < 36rem) {
+  .sl-markdown-content table :is(th, td) {
+    padding-inline: 0.48rem;
+  }
+  .sl-markdown-content td:first-child {
+    min-width: min(7rem, 25vw);
+  }
+  .sl-markdown-content table:has(th:nth-child(4)) {
+    font-size: 0.93rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .sl-markdown-content table:has(th:nth-child(4)) :is(th, td) {
+    min-width: 0;
+    padding-inline: 0.31rem;
+  }
+}
+@media (forced-colors: active) {
+  a[aria-current="page"] {
+    outline: 1px solid Highlight;
+  }
+}

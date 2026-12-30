@@ -1,0 +1,39 @@
+namespace afterborn
+
+pub struct TaskJob {
+    view: TaskReview,
+    code: str,
+    input: str,
+}
+
+priv fn runtime_failed() -> Fault {
+    problem(5, "TASK_FAILED", "The isolated task failed or exceeded its budget. Return a UTF-8 string within 256 KiB using the input global and the pure Lua library.")
+}
+
+pub fn evaluate_task(job: TaskJob) -> str fails { Fault } {
+    task_size(job.input)?
+    if job.code.len() > 16_384 || task_hash(job.code) != job.view.task.script_hash ||
+        task_hash(job.input) != job.view.task.input_hash { fail missing_approval() }
+    let output = try {
+        let limits = lua.Limits { max_steps: 250_000, max_depth: 48, max_tables: 2_048, max_mem_bytes: 8_388_608 }
+        let vm = lua.Vm.with_limits(limits)?
+        vm.set_global("input", lua.Value.from_str(job.input))?
+        vm.eval(job.code)?
+    } catch { lua.Error { .. } => fail runtime_failed() }
+    let .Some(text) = output.to_str() else { fail runtime_failed() }
+    if text.len() > 262_144 || text.contains("\0") { fail runtime_failed() }
+    text
+}
+
+test "Lua tasks expose only the declared input and cannot return logs or unbounded output" {
+    let task = TemplateTask { id: "generate", phase: "prepare", input: "name", output: "upper", script_hash: "", input_hash: task_hash("shop") }
+    let job = TaskJob { view: TaskReview { source: "app", task: move task, state: "required" }, code: "return string.upper(input)", input: "shop" }
+    job.view.task.script_hash = task_hash(job.code)
+    assert evaluate_task(job)? == "SHOP"
+    for code in ["error(input)", "while true do end", "return os.getenv('HOME')", "return io.open('input')", "return 10", "return string.rep('a', 300000)"] {
+        job.code = code.clone()
+        job.view.task.script_hash = task_hash(code)
+        let .Err(refusal) = try evaluate_task(job) else { assert false; return }
+        assert refusal.code == "TASK_FAILED" && !refusal.message.contains("shop")
+    }
+}

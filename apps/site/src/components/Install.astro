@@ -1,0 +1,73 @@
+---
+import { docs, getStarted, github, release } from "../links.ts";
+import Command from "./Command.astro";
+
+const build =
+  "bun install --frozen-lockfile --ignore-scripts\nbun run vp run setup\nbun run vp run build\n./afterborn doctor";
+---
+
+<div class="tinted">
+  <section id="install" class="wrap story">
+    <div>
+      <h2>{getStarted}</h2>
+      {release ? (
+        <p>
+          Install the CLI from a native archive or use npm. Both options run the
+          same Afterborn binary and need Git.
+        </p>
+      ) : (
+        <p>
+          Afterborn is in development. In a checkout, use Blood, Node and Bun to
+          build the CLI for Apple silicon or Linux. You’ll need Git to use it.
+        </p>
+      )}
+      <a class="line-link" href={docs("install")}>
+        {release ? "Verify your installation" : "See build requirements"}
+      </a>
+      <a class="line-link" href={docs()}>
+        Try your first update
+      </a>
+    </div>
+    {release ? (
+      <div class="downloads">
+        <h3>Native CLI</h3>
+        <p>
+          Read <a href={`${github}/blob/v${release}/install.sh`}>install.sh</a>{" "}
+          from the v{release} tag. Save it in your current directory.
+        </p>
+        <Command
+          text={`sh install.sh --version ${release}`}
+          label="Copy the native install command"
+        />
+        <a href={`${github}/releases/tag/v${release}`}>
+          Release notes, binaries and checksums
+        </a>
+        <h3>npm</h3>
+        <Command
+          text={`npm install -g @ueberbrot/afterborn@${release}`}
+          label="Copy the npm install command"
+        />
+      </div>
+    ) : (
+      <Command text={build} label="Copy build commands" />
+    )}
+  </section>
+</div>
+<style>
+  .downloads {
+    min-width: 0;
+  }
+  .downloads p {
+    font-size: 1.1rem;
+  }
+  .downloads :global(.command) {
+    margin-block: 0.9rem;
+  }
+  h3:not(:first-child) {
+    margin-top: 2.1rem;
+  }
+  .line-link {
+    margin-right: 1rem;
+    margin-top: 1.5rem;
+  }
+</style>

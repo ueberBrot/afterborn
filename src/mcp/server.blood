@@ -1,0 +1,158 @@
+namespace afterborn
+
+priv struct Wire {
+    runner: mcp.stdio.Runner,
+    session: mcp.Session,
+    framer: mcp.LineFramer,
+    line: std.bytes.Bytes,
+    buffer: std.bytes.Bytes,
+    offset: u64 = 0,
+    closed: bool = false,
+    queued: Vec<mcp.Tool.Call> = [],
+}
+
+priv fn Wire.flush(mut wire: Wire) needs { std.sys.Stdio } fails { Fault } {
+    let ok = wire.runner.flush(mut wire.session) catch { _ => fail mcp_transport() }
+    if !ok { wire.closed = true }
+}
+
+priv fn Wire.read(mut wire: Wire, mut poll: std.sys.Poller, busy: bool)
+    -> Option<mcp.Event> needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    if wire.offset == wire.buffer.len() {
+        if busy {
+            let events: Vec<std.sys.PollEvent> = []
+            if std.sys.Poll.wait(mut poll, mut events, .Some(8_000_000))? == 0 { return .None }
+        }
+        wire.offset = 0
+        wire.buffer.clear()
+        if std.sys.Stdio.read_in_max(mut wire.buffer, 65_536)? == 0 {
+            wire.closed = true
+            match wire.framer.finish_into(mut wire.line) {
+                .Line => return wire.session.feed(wire.line.view_of()),
+                .TooLong => wire.session.reject_oversized(),
+                .Empty => {}
+            }
+            return .None
+        }
+    }
+    let step = wire.framer.feed(wire.buffer.view_range(wire.offset, wire.buffer.len()), mut wire.line)
+    match step {
+        .Line(n) => {
+            wire.offset += n
+            return wire.session.feed(wire.line.view_of())
+        }
+        .TooLong(n) => {
+            wire.offset += n
+            wire.session.reject_oversized()
+        }
+        .NeedMore => { wire.offset = wire.buffer.len() }
+    }
+    .None
+}
+
+priv fn Wire.receive(mut wire: Wire, mut poll: std.sys.Poller, active: Option<mcp.CallId>) -> bool
+    needs { std.sys.Stdio, std.sys.Poll } fails { Fault, std.sys.IoError } {
+    let cancelled = false
+    if wire.read(mut poll, active.is_some())? is .Some(event) {
+        match move event {
+            .CallTool { call } => { wire.queued.push(move call) }
+            .ReadResource { request } => {
+                if mcp_guide(request.uri) is .Some(page) {
+                    let _ = wire.session.reply_resource_contents(request.id, [move page]) catch { _ => fail mcp_transport() }
+                } else {
+                    let err = mcp.resource_not_found(request.uri, "Unknown guide. Use resources/list to discover supported guides.")
+                    let _ = wire.session.reply_error(request.id, move err)
+                }
+            }
+            .Cancelled { call, .. } => {
+                if call is .Some(id) {
+                    if active == .Some(id) { cancelled = true }
+                    else {
+                        for i in 0..wire.queued.len() {
+                            if wire.queued[i].id != id { continue }
+                            let _ = wire.queued.try_remove(i)
+                            let _ = wire.session.reply_tool(id, mcp.Tool.Result.error("Cancelled."))
+                            break
+                        }
+                    }
+                }
+            }
+            .Initialized { .. } | .LogLevelChanged { .. } => {}
+            .ListResources { request: mcp.ListRequest { id, .. } } |
+            .ListPrompts { request: mcp.ListRequest { id, .. } } |
+            .GetPrompt { request: mcp.Prompt.Get { id, .. } } |
+            .Request { request: mcp.RawRequest { id, .. } } => {
+                let _ = wire.session.reply_error(id, jsonrpc.RpcError.method_not_found())
+            }
+        }
+    }
+    wire.flush()?
+    cancelled
+}
+
+priv fn listen(move wire: Wire, id: mcp.CallId, finished: std.sync.Atomic<bool>, token: std.tasks.CancelToken)
+    -> Wire needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } fails { Fault } {
+    let poll = std.sys.Poll.open() catch { _ => fail mcp_transport() }
+    defer std.sys.Poll.close(mut poll) catch { _ => fail mcp_transport() }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => fail mcp_transport() }
+    while !finished.load(.Acquire) {
+        let cancelled = wire.receive(mut poll, .Some(id)) catch {
+            std.sys.IoError { .. } => { token.cancel(); fail mcp_transport() },
+            err => { token.cancel(); fail err },
+        }
+        if cancelled || wire.closed { token.cancel(); break }
+    }
+    move wire
+}
+
+priv fn serve_call(move wire: Wire, host: McpHost, call: mcp.Tool.Call)
+    -> Wire needs { std.sys.Host, std.tasks.Tasks } fails { Fault } {
+    let q = mcp_request(host, call) catch {
+        err => {
+            let answer = failure(err)
+            let fault = if err.code == "MCP_APPROVAL" { -32001 } else { -32602 }
+            let _ = wire.session.reply_error(call.id, jsonrpc.RpcError.with_data(fault, answer.text.clone(), diagnostic(answer, "mcp")))
+            wire.flush()?
+            return move wire
+        }
+    }
+    let _ = wire.session.notify_progress(call.id, mcp.Progress {
+        progress: 0.0, total: .Some(1.0), message: .Some("Checking the project and reviewed inputs.") })
+    wire.flush()?
+    if wire.closed { return move wire }
+    let finished = std.sync.Atomic.new(false)
+    let input = std.sync.Channel.new<Wire>(1)
+    defer std.sync.Channel.release(move input)
+    if input.try_send(move wire).is_err() { fail mcp_transport() }
+    scope {
+        let token = std.tasks.scope_token()
+        let id = call.id
+        let task = fork {
+            let ready = input.recv() catch { _ => fail mcp_transport() }
+            listen(move ready, id, finished, token)?
+        }
+        let result = mcp_result(host, q)
+        finished.store(true, .Release)
+        let outcome = std.tasks.Task.join(move task)
+        let .Ok(state) = move outcome else { fail mcp_transport() }
+        wire = move state
+        let _ = wire.session.notify_progress(call.id, mcp.Progress {
+            progress: 1.0, total: .Some(1.0), message: .Some("Result ready.") })
+        let _ = wire.session.reply_tool(call.id, move result)
+    }
+    wire.flush()?
+    move wire
+}
+
+pub fn serve_mcp(host: McpHost) needs { std.sys.Host, std.tasks.Tasks } fails { Fault, std.sys.IoError } {
+    let session = mcp_session(host) catch { _ => fail mcp_transport() }
+    let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { _ => fail mcp_transport() }
+    let wire = Wire { session: move session, framer: move framer, runner: mcp.stdio.Runner.new(),
+        line: std.bytes.Bytes.new(), buffer: std.bytes.Bytes.new() }
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    while !wire.closed {
+        if wire.queued.try_remove(0) is .Some(call) { wire = serve_call(move wire, host, call)? }
+        else { let _ = wire.receive(mut poll, .None)? }
+    }
+}

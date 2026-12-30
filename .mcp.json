@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "semguard": {
+      "command": "./node_modules/.bin/vp",
+      "args": ["exec", "semguard", "mcp"]
+    },
+    "spock": {
+      "command": "./node_modules/.bin/vp",
+      "args": ["exec", "spock", "mcp", "--root", "."]
+    },
+    "fallow": {
+      "command": "./node_modules/.bin/vp",
+      "args": ["exec", "fallow-mcp", "--read-only"]
+    }
+  }
+}

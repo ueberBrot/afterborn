@@ -1,0 +1,206 @@
+namespace afterborn
+
+pub fn same_import_scope(source: Source, old: Pin) fails { Fault } {
+    if source.skip != old.source.skip {
+        fail problem(5, "IMPORT_SCOPE", "Restore the accepted skip list. Use an ownership policy to preserve additional paths.")
+    }
+}
+
+pub fn target_lock(store: str, p: Project, selected: Vec<str>, fixed: Option<Plan>, q: Request, mut revisions: Vec<RevisionChange>)
+    -> Lock needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let sources = parse_manifest(p.config)?
+    for id in selected { if previous(p.lock.sources, id).is_none() { fail usage("Unknown source ID.") } }
+    let inputs = overrides(q, selected)?
+    let pins: Vec<Pin> = []
+    let records: Vec<Record> = []
+    for s in sources {
+        let .Some(old) = previous(p.lock.sources, s.id) else { fail usage("Use add to attach a new source.") }
+        if s.repo != old.source.repo || s.kind != old.source.kind { fail problem(5, "ORIGIN_CHANGED", "The source location differs from the accepted origin.") }
+        same_import_scope(s, old)?
+        let dependent = !selected.contains(s.id)
+        if dependent {
+            if s != old.source { fail problem(5, "UNSELECTED_CHANGE", "Include the source with changed configuration in this update.") }
+            if bound_answers(s, pins)? == bound_answers(s, p.lock.sources)? {
+                pins.push(old.clone())
+                for file in layer_files(p.lock.files, s.id) { records.push(file.clone()) }
+                continue
+            }
+        }
+        let target: Option<Pin> = .None
+        if dependent { target = .Some(old.clone()) }
+        else if fixed is .Some(plan) {
+            target = previous(plan.sources, s.id)
+            if target.is_none() { fail stale() }
+        }
+        let opts = RenderOptions { root: p.root.clone(), previous: old.answers.clone(), base: .Some(old.clone()),
+            inputs: if dependent { Overrides {} } else { inputs.clone() }, historical: dependent, rebind: dependent }
+        opts.recover_rules(p.lock, old)
+        bind_inputs(mut opts, s, pins)?
+        let lease = repository(p.root, s, q.offline(), p.access)?
+        defer lease.release()
+        let dir = lease.dir.clone()
+        let rendered = render_source(store, dir, s, target, opts)?
+        rendered.pin.source = s.clone()
+        if dependent && old.revision != rendered.pin.revision {
+            fail problem(5, "DEPENDENCY_CHANGED", "Include ${s.id} to authorize a new snapshot.")
+        }
+        let revision = revision_change(dir, old, rendered.pin)?
+        lease.verify()?
+        if dependent { revision.kind = "rebind" }
+        classify_inputs(mut revision, old, s, rendered.pin.recipe_blob != old.recipe_blob)
+        classify_migrations(mut revision, old, rendered.pin)?
+        if task_review_changed(old, rendered.pin) { revision.review = true }
+        revisions.push(move revision)
+        pins.push(rendered.pin.clone())
+        for entry in rendered.records { records.push(entry.clone()) }
+    }
+    if pins.len() != p.lock.sources.len() { fail usage("Use remove to detach a source.") }
+    let target = assemble(store, p.config, pins, records, p.lock.seeded)?
+    recipe_collisions(p.lock.files, pins)?
+    recipe_collisions(target.files, p.lock.sources)?
+    if p.lock.owners != target.owners {
+        for id in [pin.source.id.clone() for pin in pins] {
+            if !selected.contains(id) { fail usage("Review all sources when changing ownership rules.") }
+        }
+    }
+    target
+}
+
+pub fn propose(store: str, q: Request, p: Project, ws: Workspace) -> Preview
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    preflight(p, ws)?
+    let fixed = saved(q, p, ws)?
+    prepare_store(store, p)?
+    verify_base(store, p, q.offline())?
+    let selection = q.all("--source")
+    if fixed is .Some(plan) { selection = plan.selected_sources.clone() }
+    if selection.is_empty() { selection = [pin.source.id.clone() for pin in p.lock.sources] }
+    let revisions: Vec<RevisionChange> = []
+    let lock = target_lock(store, p, selection, fixed, q, mut revisions)?
+    let decisions = review_decisions(q)?
+    if fixed is .Some(prior) { decisions = prior.decisions.clone() }
+    let preview = merge_preview(store, p, ws, lock, p.config, selection, revisions, Application { decisions: move decisions })?
+    if fixed is .Some(prior) && std.json.encode(prior) != std.json.encode(preview.plan) { fail stale() }
+    if q.has("--save") { save_plan(q, p, ws, preview.plan)? }
+    preview
+}
+
+pub fn reviewed_diff(store: str, from: str, to: str) -> str needs { std.sys.Host } fails { Fault } {
+    let patch = run_git(store, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", from.clone(), to.clone(), "--"])?
+    if patch.status != 0 { fail git_failed() }
+    std.text.from_utf8(patch.bytes) catch { std.Malformed { .. } => readable_diff(patch.bytes) }
+}
+
+pub fn proposal_command(q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let p = open_project()?
+    if q.command == "outdated" { return freshness(p, q)? }
+    let ws = workspace(p)?
+    let scratch = std.r#test.TempDir.with_prefix("afterborn-plan-")?
+    defer scratch.close()?
+    let store = scratch.path()
+    let preview = propose(store, q, p, ws)?
+    proposal_reply(q, p, ws, store, preview)?
+}
+
+pub fn proposal_reply(q: Request, p: Project, ws: Workspace, store: str, preview: Preview)
+    -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if needs_preparation(preview.plan.tasks) && (q.command == "export" || q.command == "diff") { fail blocked_task() }
+    if q.command == "propose" { return branch_proposal(q, p, ws, store, preview)? }
+    if q.command == "export" { return export_upstream(store, q, p, ws, preview)? }
+    let answer = if q.command == "update" && !q.has("--dry-run") { apply_plan(q, p, ws, store, preview)? }
+        else { preview.reply() }
+    answer.warnings = rule_warnings(preview.plan.sources)
+    if q.command == "diff" {
+        let upstream = q.has("--upstream")
+        let from = if upstream { p.lock.pristine_tree.clone() } else { p.head.clone() }
+        let to = if upstream { preview.pristine.clone() } else { preview.merged.clone() }
+        let diff = reviewed_diff(store, from, to)?
+        answer.text = diff.clone()
+        answer.data = "{\"plan\":${answer.data},\"diff\":${quote(diff)}}"
+    }
+    answer
+}
+
+priv fn freshness(p: Project, q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let selection = q.all("--source")
+    for id in selection { if previous(p.lock.sources, id).is_none() { fail usage("Unknown source ID.") } }
+    let rows: Vec<RevisionChange> = []
+    let changed = false
+    let text = if q.offline() { "Cached source revisions" } else { "Source revisions" }
+    let desired = parse_manifest(p.config)?
+    if desired.len() != p.lock.sources.len() { fail usage("Use add or remove to change the number of sources.") }
+    for source in desired {
+        let .Some(old) = previous(p.lock.sources, source.id) else { fail invalid_config() }
+        if !selection.is_empty() && !selection.contains(source.id) { continue }
+        if source.repo != old.source.repo || source.kind != old.source.kind {
+            fail problem(5, "ORIGIN_CHANGED", "The source location differs from the accepted origin.")
+        }
+        same_import_scope(source, old)?
+        let lease = repository(p.root, source, q.offline(), p.access)?
+        defer lease.release()
+        let dir = lease.dir.clone()
+        let pin = if old.source.kind == "directory" && source.renderer != "plain" {
+            Pin { source: source.clone(), revision: snapshot_revision(directory_files(dir, source.subdir)?), label: old.label.clone() }
+        } else if old.source.kind == "directory" {
+            let scratch = std.r#test.TempDir.with_prefix("afterborn-snapshot-")?
+            defer scratch.close()?
+            let store = scratch.path()
+            init_repo(store, git(p.root, ["rev-parse", "--show-object-format"])?)?
+            render_source(store, dir, source, .None, RenderOptions { root: p.root.clone() })?.pin
+        } else { pin_source(dir, source)? }
+        let revision = revision_change(dir, old, pin)?
+        let recipe_changed = false
+        if source.renderer == "native" || source.renderer == "recipe" {
+            let recipe = recipe_text(p.root, source, RenderOptions { root: p.root.clone() }, pin)?
+            if source.renderer == "recipe" { pin.recipe_blob = blob_digest(recipe, p.lock.pristine_tree.len()) }
+            recipe_changed = old.recipe_blob != pin.recipe_blob
+            if recipe_changed || old.revision != pin.revision || old.source != source {
+                let files: Vec<Blob> = if source.renderer == "recipe" { [] }
+                    else if source.kind == "directory" { directory_files(dir, source.subdir)? }
+                    else { load_tree(dir, pin.revision, source.subdir)? }
+                if source.kind == "directory" && source.renderer == "native" && snapshot_revision(files) != pin.revision { fail stale() }
+                let doc = template_doc(files, source.renderer, recipe)?
+                inherit_version(old, mut pin)
+                define_migrations(doc, mut pin)?
+                classify_migrations(mut revision, old, pin)?
+                if task_declarations_changed(old, task_scripts(doc)?) { revision.review = true }
+            }
+        }
+        lease.verify()?
+        classify_inputs(mut revision, old, source, recipe_changed)
+        if revision.kind != "unchanged" { changed = true }
+        text.push("\n  ${revision.id}  ${revision.kind}  ${revision.to}")
+        if revision.review { text.push("  review required") }
+        for step in revision.migrations {
+            text.push("\n    ${step.id}  ${step.kind}  ${quote(step.from)} → ${quote(step.to)}")
+        }
+        rows.push(move revision)
+    }
+    Reply { status: if changed && q.has("--fail-on-update") { 3 } else { 0 },
+        state: if changed { "outdated" } else { "ok" }, text: move text,
+        data: "{\"changed\":$changed,\"revisions\":${std.json.encode(rows)}}" }
+}
+
+priv fn readable_diff(data: [u8]) -> str {
+    let text = ""
+    let i: u64 = 0
+    while i < data.len() {
+        let end = std.bytes.find_byte(data, i, data.len(), 10)
+        let row = std.text.from_utf8_slice(data[i..end]) ?? "[non-UTF-8 line omitted]"
+        text.push(row)
+        if end < data.len() { text.push("\n") }
+        i = end + 1
+    }
+    text
+}
+
+priv fn classify_inputs(mut revision: RevisionChange, old: Pin, source: Source, recipe_changed: bool) {
+    if old.source.renderer != source.renderer && !revision.review {
+        revision.kind = "renderer"
+        revision.review = true
+    } else if revision.kind == "unchanged" {
+        if recipe_changed { revision.kind = "recipe" }
+        else if old.source != source { revision.kind = "selector" }
+    }
+
+}

@@ -1,0 +1,106 @@
+namespace afterborn
+
+pub struct ImportedBaseline {
+    base: str,
+    origin: str,
+    renderer: str,
+    checkout: str = "",
+    subdir: str = ".",
+    skip: Vec<str> = [],
+    answers: Vec<Answer> = [],
+}
+
+priv fn invalid_metadata() -> Fault {
+    problem(2, "INVALID_METADATA", "Choose one committed Copier answers file or Cruft JSON file with a known source, revision and nonsecret context.")
+}
+
+priv fn ordinary_answers(rows: Vec<Answer>) -> Vec<Answer> fails { Fault } {
+    let answers: Vec<Answer> = []
+    for row in rows {
+        if row.key.starts_with("_") { continue }
+        if !variable_name(row.key) { fail invalid_metadata() }
+        answers.push(row.clone())
+    }
+    answers
+}
+
+priv fn decode_metadata(text: str, cruft: bool) -> ImportedBaseline fails { Fault } {
+    let rows = read_context(text, cruft)?
+    if !cruft {
+        return ImportedBaseline { base: context_str(rows, "_commit")?, origin: context_str(rows, "_src_path")?,
+            renderer: "copier", answers: ordinary_answers(rows)? }
+    }
+    let .Some(context) = lookup_answer(rows, "context") else { fail invalid_metadata() }
+    let nested = context.get("cookiecutter") catch { _ => fail invalid_metadata() }
+    let values = answer_map(nested)?
+    let info = ImportedBaseline { base: context_str(rows, "commit")?, origin: context_str(rows, "template")?,
+        checkout: context_str(rows, "checkout")?, subdir: context_str(rows, "directory", ".")?,
+        renderer: "cookiecutter", answers: ordinary_answers(values)? }
+    if info.subdir.is_empty() { info.subdir = "." }
+    if !git_oid(info.base) || context_str(values, "_template", info.origin)? != info.origin ||
+        context_str(values, "_commit", info.base)? != info.base { fail invalid_metadata() }
+    if lookup_answer(rows, "skip") is .Some(list) && !list.is_null() { info.skip = context_paths(list)? }
+    info
+}
+
+pub fn adoption_context(p: Project, mut request: Request, mut source: Source)
+    -> Vec<Answer> needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let name = request.value("--metadata")
+    managed_path(name)?
+    let full = "${p.root}/$name"
+    if source.kind != "git" || std.sys.Fs.resolve(full)? != full { fail invalid_metadata() }
+    let committed = run_git(p.root, ["cat-file", "blob", "${p.head}:$name"])?
+    if committed.status != 0 { fail invalid_metadata() }
+    let text = committed.text()?
+    if control_text(full)? != std.text.replace(text, "\r\n", "\n") { fail invalid_metadata() }
+    let cruft = name.ends_with(".json")
+    if !cruft && !name.ends_with(".yml") && !name.ends_with(".yaml") { fail invalid_metadata() }
+    let meta = decode_metadata(text, cruft)?
+    if meta.origin.is_empty() || meta.base.is_empty() || meta.base.starts_with("-") || meta.base.contains("\0") {
+        fail invalid_metadata()
+    }
+    let local = transport(source.repo)?.is_empty()
+    let canonical = if local { std.path.normalize(std.path.join(p.root, source.repo)) } else { source.repo.clone() }
+    let recorded = expand(meta.origin) catch { _ => fail invalid_metadata() }
+    let origin = if local {
+        let path = if recorded.starts_with("/") { recorded.clone() } else { std.path.join(p.root, recorded) }
+        std.sys.Fs.resolve(path) ?? ""
+    } else { recorded.clone() }
+    if origin != canonical {
+        fail problem(5, "METADATA_ORIGIN", "The recorded template differs from the supplied source. Verify its identity or adopt a separately reviewed baseline with --base.")
+    }
+    source.renderer = meta.renderer.clone()
+    source.subdir = meta.subdir.clone()
+    if source.selector.is_empty() { source.selector = meta.checkout.clone() }
+    source.skip = meta.skip.clone()
+    if !source.skip.contains(name) { source.skip.push(name.clone()) }
+    request.values.insert("--base", [meta.base.clone()])
+    source.validate()?
+    meta.answers.clone()
+}
+
+pub fn copier_revision(dir: str, name: str) -> str needs { std.sys.Host } fails { Fault } {
+    if git_oid(name) { return name.clone() }
+    let exact = run_git(dir, ["show-ref", "--verify", "--quiet", "refs/tags/$name"])?.status == 0
+    let start = if (try std.text.rfind(name, "-g")) is .Ok(index) { index + 2 } else { 0 }
+    let prefix = name[start..name.len()].clone()
+    if prefix.len() >= 4 && prefix.len() <= 64 {
+        for c in prefix.chars() {
+            if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return name.clone() }
+        }
+        let hash = git(dir, ["rev-parse", "--disambiguate=$prefix"])?
+        if git_oid(hash) && git(dir, ["cat-file", "-t", hash.clone()])? == "commit" {
+            let description = run_git(dir, ["describe", "--tags", "--always", "--abbrev=${prefix.len()}", hash.clone()])?
+            if description.status == 0 && description.scalar()? == name {
+                if !exact { return hash.clone() }
+                if commit_at(dir, "refs/tags/$name")? != hash {
+                    fail problem(5, "METADATA_REVISION", "The recorded Git description and tag identify different commits. Supply an independently verified full --base and original answers.")
+                }
+            }
+        }
+        if !exact {
+            fail problem(5, "METADATA_REVISION", "The recorded Git description cannot be verified. Supply an independently verified full --base and original answers.")
+        }
+    }
+    name.clone()
+}

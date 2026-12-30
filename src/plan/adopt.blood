@@ -1,0 +1,125 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct Drift { path: str, local: str }
+
+pub fn no_project_base() -> Fault {
+    problem(5, "NO_BASE", "No committed afterborn.lock was found. Start with init or adopt a known baseline.")
+}
+
+pub fn accepted_controls(p: Project) -> bool needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if !p.accepted.is_empty() { return control_text("${p.root}/afterborn.lock")? == p.accepted }
+    if !git(p.root, ["ls-tree", "-z", p.head.clone(), "--", "afterborn.toml", "afterborn.lock"])?.is_empty() {
+        return false
+    }
+    optional_stat("${p.root}/afterborn.toml")?.is_none() && optional_stat("${p.root}/afterborn.lock")?.is_none()
+}
+
+pub fn tree_records(root: str, rev: str) -> Vec<Record> needs { std.sys.Host } fails { Fault } {
+    let rows = git(root, ["ls-tree", "-rz", rev.clone()])?
+    let files: Vec<Record> = []
+    for row in rows.split("\0") {
+        if row.is_empty() { continue }
+        let tab = row.find("\t") catch { _ => fail git_failed() }
+        let name = row[tab+1..row.len()].clone()
+        let parts = row[0..tab].clone().split(" ")
+        if parts.len() != 3 || !git_oid(parts[2]) { fail git_failed() }
+        files.push(Record { path: move name, origin: "", mode: parts[0].clone(), owner: "", blob: parts[2].clone() })
+    }
+    files
+}
+
+pub fn adoption_drift(p: Project, target: Lock) -> Vec<Drift> needs { std.sys.Host } fails { Fault } {
+    let files = tree_records(p.root, p.head)?
+    let current = by_path(files)
+    let drift: Vec<Drift> = []
+    let unclaimed = move files
+    for record in target.files {
+        let local = local_difference(current, record)
+        if local == "unchanged" { continue }
+        if local == "deleted" { unclaimed.push(record.clone()) }
+        drift.push(Drift { path: record.path.clone(), local: move local })
+    }
+    ensure_distinct(unclaimed)?
+    check_collisions(p, [item.path.clone() for item in target.files])?
+    drift
+}
+
+pub fn historic_source(q: Request, source: Source, dir: str) -> Source needs { std.sys.Host } fails { Fault } {
+    if q.has("--snapshot") {
+        if source.kind != "directory" || q.has("--renderer") && source.renderer != "plain" || q.has("--recipe") {
+            fail usage("Supply a pristine, non-Git directory for --snapshot.")
+        }
+        let literal = source.clone()
+        literal.renderer = "plain"
+        return literal
+    }
+    if source.kind != "git" { fail usage("Use --snapshot with a pristine directory or --base with a Git repository.") }
+    let base = if q.has("--metadata") && source.renderer == "copier" { copier_revision(dir, q.value("--base"))? }
+        else { q.value("--base") }
+    let historic = source.clone()
+    historic.version = ""
+    historic.selector = if git_oid(base) || base.starts_with("refs/tags/") { base.clone() } else { "refs/tags/$base" }
+    let pin = pin_source(dir, historic)?
+    if git_oid(base) && pin.revision != base {
+        fail problem(5, "BASE_NOT_COMMIT", "Supply an exact commit ID or a tag name.")
+    }
+    pin.source.clone()
+}
+
+pub fn adopt(q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let p = open_project(true)?
+    if !p.accepted.is_empty() || !accepted_controls(p)? {
+        fail problem(5, "ALREADY_MANAGED", "Existing Afterborn metadata must be preserved. Use add or inspect the current baseline.")
+    }
+    let ws = workspace(p)?
+    preflight(p, ws)?
+    let scratch = std.r#test.TempDir.with_prefix("afterborn-adopt-")?
+    defer scratch.close()?
+    let store = scratch.path()
+    prepare_store(store, p)?
+    let request = q.clone()
+    if q.has("--snapshot") { request.words = [q.value("--snapshot")] }
+    let source = new_source(request, p.root)?
+    if q.has("--snapshot") && source.kind != "directory" { fail usage("Use --snapshot only with a pristine local directory.") }
+    let context = if q.has("--metadata") { adoption_context(p, mut request, mut source)? } else { [] }
+    let lease = repository(p.root, source, q.offline())?
+    defer lease.release()
+    let dir = lease.dir.clone()
+    let historic = historic_source(request, source, dir)?
+    let opts = init_options(request, source)?
+    if q.has("--metadata") { opts.inputs.file = move context }
+    opts.root = p.root.clone()
+    opts.inputs.interactive = false
+    let candidate = render_source(store, dir, historic, .None, opts)?
+    let pin = candidate.pin.clone()
+    if source.kind == "git" {
+        let tracking = pin_source(dir, source)?
+        if pin.revision == tracking.revision {
+            if (pin.source.renderer == "native" || pin.source.renderer == "recipe") && pin.template_version.is_empty() && tag_version(pin) is .Some(version) {
+                pin.template_version = version.to_str()
+            }
+            pin.label = tracking.label.clone()
+        }
+        pin.source.selector = tracking.source.selector.clone()
+        pin.source.version = tracking.source.version.clone()
+    }
+    if !q.has("--defaults") {
+        for answer in pin.answers {
+            let key = answer.key.clone()
+            if lookup_answer(scoped_answers(opts.inputs.data, source.id), key).is_none() &&
+                lookup_answer(scoped_answers(opts.inputs.file, source.id), key).is_none() {
+                fail problem(2, "BASE_ANSWERS", "Supply the original value for ${source.id}.$key or explicitly accept defaults with --defaults.")
+            }
+        }
+    }
+    let config = with_owners(q, "format = 1\n${pin.source.toml_block()}")?
+    let lock = assemble(store, config, [pin.clone()], candidate.records, [])?
+    let preview = merge_preview(store, p, ws, lock, config, [source.id.clone()], [])?
+    if !preview.plan.conflicts.is_empty() { fail problem(5, "ADOPTION_COLLISION", "Move existing metadata out of the way before adopting.") }
+    let result = layer_reply(q, p, ws, store, preview, "adoption")?
+    if q.has("--metadata") {
+        result.warnings.push(Warning { code: "IMPORTED_BASELINE", message: "Afterborn will own future updates. Retain the original metadata for reference and disable updates by the previous tool." })
+    }
+    result
+}

@@ -1,0 +1,105 @@
+const IGNORE_BASE: Bool;
+const REPLACE_WORK: Bool;
+
+struct Proposal {
+    reviewed: Bool,
+    stale: Bool,
+    stale_write: Bool,
+    tip: Nat,
+    edited: Bool,
+}
+
+impl Proposal {
+    action init() -> Proposal {
+        Proposal { reviewed: false, stale: false, stale_write: false, tip: 0, edited: false, }
+    }
+
+    action review(self) -> Proposal {
+        require !self.reviewed;
+        Self {
+            ..self,
+            reviewed: true,
+        }
+    }
+
+    action advance(self) -> Proposal {
+        require self.reviewed && !self.stale;
+        Self {
+            ..self,
+            stale: true,
+        }
+    }
+
+    action create(self) -> Proposal {
+        require self.reviewed && (!self.stale || IGNORE_BASE) && self.tip == 0;
+        Self {
+            ..self,
+            tip: 1,
+            stale_write: self.stale,
+        }
+    }
+
+    action reuse(self) -> Proposal {
+        require self.tip == 1 && !self.stale;
+        self
+    }
+
+    action edit(self) -> Proposal {
+        require self.tip == 1;
+        Self {
+            ..self,
+            tip: 2,
+            edited: true,
+        }
+    }
+
+    action refuse(self) -> Proposal {
+        require self.stale || self.tip == 2;
+        Self {
+            ..self,
+            tip: if self.edited && REPLACE_WORK { 1 } else { self.tip },
+        }
+    }
+
+    action next(self) -> Proposal {
+        any {
+            self.review(),
+            self.advance(),
+            self.create(),
+            self.reuse(),
+            self.edit(),
+            self.refuse(),
+        }
+    }
+
+    fn current_base(self) -> Bool {
+        self.tip > 0 ==> self.reviewed && !self.stale_write
+    }
+
+    fn preserve_work(self) -> Bool {
+        self.edited ==> self.tip == 2
+    }
+}
+
+model proposal {
+    const IGNORE_BASE = false;
+    const REPLACE_WORK = false;
+    init = Proposal::init;
+    next = Proposal::next;
+    invariants = [
+        Proposal::current_base,
+        Proposal::preserve_work,
+    ];
+}
+
+model stale_proposal {
+    ..proposal;
+    const IGNORE_BASE = true;
+    expect = invariant(Proposal::current_base);
+}
+
+model overwritten_proposal {
+    ..proposal;
+    const REPLACE_WORK = true;
+    expect = invariant(Proposal::preserve_work);
+}

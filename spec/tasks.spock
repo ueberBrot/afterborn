@@ -1,0 +1,136 @@
+const REUSE_APPROVAL: Bool;
+const REPLAY_REPORT: Bool;
+
+struct Reports {
+    revision: Nat,
+    grant: Nat,
+    reports: Nat,
+    recorded: Bool,
+    uncertain: Bool,
+    stale: Bool,
+}
+
+impl Reports {
+    action init() -> Reports {
+        Reports {
+            revision: 1,
+            grant: 0,
+            reports: 0,
+            recorded: false,
+            uncertain: false,
+            stale: false,
+        }
+    }
+
+    action review(self) -> Reports {
+        require !self.recorded;
+        Self {
+            ..self,
+            grant: self.revision,
+        }
+    }
+
+    action edit(self) -> Reports {
+        require !self.recorded && self.revision == 1;
+        Self {
+            ..self,
+            revision: 2,
+        }
+    }
+
+    action reject(self) -> Reports {
+        require !self.recorded && self.grant != 0 && self.grant != self.revision;
+        Self {
+            ..self,
+            stale: REUSE_APPROVAL,
+        }
+    }
+
+    action publish(self) -> Reports {
+        require !self.recorded && self.grant == self.revision;
+        Self {
+            ..self,
+            reports: 1,
+            recorded: true,
+        }
+    }
+
+    action before_output(self) -> Reports {
+        require !self.recorded && self.grant == self.revision;
+        Self {
+            ..self,
+            recorded: true,
+            uncertain: true,
+        }
+    }
+
+    action interrupt(self) -> Reports {
+        require !self.recorded && self.grant == self.revision;
+        Self {
+            ..self,
+            reports: 1,
+            recorded: true,
+            uncertain: true,
+        }
+    }
+
+    action acknowledge(self) -> Reports {
+        require self.uncertain;
+        Self {
+            ..self,
+            uncertain: false,
+        }
+    }
+
+    action retry(self) -> Reports {
+        require self.recorded;
+        Self {
+            ..self,
+            reports: if REPLAY_REPORT { 2 } else { self.reports },
+        }
+    }
+
+    action next(self) -> Reports {
+        any {
+            self.review(),
+            self.edit(),
+            self.reject(),
+            self.publish(),
+            self.before_output(),
+            self.interrupt(),
+            self.acknowledge(),
+            self.retry(),
+        }
+    }
+
+    fn exact_review(self) -> Bool {
+        !self.stale && (self.recorded ==> self.grant == self.revision)
+    }
+
+    fn once(self) -> Bool {
+        self.reports <= 1 && (self.reports == 1 ==> self.recorded)
+    }
+}
+
+model tasks {
+    const REUSE_APPROVAL = false;
+    const REPLAY_REPORT = false;
+    init = Reports::init;
+    next = Reports::next;
+    invariants = [
+        Reports::exact_review,
+        Reports::once,
+    ];
+}
+
+model stale_grant {
+    ..tasks;
+    const REUSE_APPROVAL = true;
+    expect = invariant(Reports::exact_review);
+}
+
+model repeats_report {
+    ..tasks;
+    const REPLAY_REPORT = true;
+    expect = invariant(Reports::once);
+}

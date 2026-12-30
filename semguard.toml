@@ -1,0 +1,7 @@
+[files]
+exclude = [".agents/skills/**", ".claude/skills/**", "skills-lock.json"]
+
+[rules]
+packs = ["structure", "spock", "json", "toml", "datalog", "bash", "yaml"]
+dir = ".semguard/rules"
+inline_ignore = "reason"

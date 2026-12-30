@@ -1,0 +1,145 @@
+---
+interface Props {
+  text: string;
+  label?: string;
+}
+
+const { text, label = "Copy command" } = Astro.props;
+---
+
+<div class="command">
+  <pre><code>{text}</code></pre>
+  <button type="button" aria-label={label} data-copy hidden>
+    <svg
+      width="19"
+      height="19"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.45"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <g class="copy">
+        <rect x="6.5" y="6.5" width="10.8" height="10.8" rx="1.5" />
+        <path d="M4.1 13H3.5A1.5 1.5 0 0 1 2 11.5V3.8a1.5 1.5 0 0 1 1.5-1.5H11A1.5 1.5 0 0 1 12.5 4v.7" />
+      </g>
+      <path class="tick" d="m3 10 4 4 10-10" />
+    </svg>
+  </button>
+  <span class="feedback" role="status"></span>
+</div>
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>(
+    "[data-copy]"
+  )) {
+    const group = button.closest(".command");
+    const code = group?.querySelector("code");
+    const feedback = group?.querySelector(".feedback");
+
+    if (!code || !feedback || !navigator.clipboard) {
+      continue;
+    }
+
+    button.hidden = false;
+    let timer: number | undefined;
+    button.addEventListener("click", async () => {
+      window.clearTimeout(timer);
+
+      try {
+        await navigator.clipboard.writeText(code.textContent ?? "");
+        feedback.textContent = "Copied";
+        button.dataset.copied = "true";
+      } catch {
+        delete button.dataset.copied;
+        feedback.textContent = "Select the text to copy it";
+      }
+
+      timer = window.setTimeout(() => {
+        delete button.dataset.copied;
+        feedback.textContent = "";
+      }, 2200);
+    });
+  }
+</script>
+<style>
+  .command {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    min-width: 0;
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    border-radius: 0.48rem;
+    font-size: 0.92rem;
+    color: var(--ink);
+  }
+  .command pre {
+    min-width: 0;
+    flex: 1;
+    padding: 1.15rem 1.25rem;
+  }
+  .command pre code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  @media (width < 32rem) {
+    .command pre {
+      padding: 1rem 0 1rem 0.86rem;
+      font-size: 0.85rem;
+    }
+  }
+  button {
+    border: 0;
+    margin: 0.48rem;
+    color: var(--muted);
+    background: transparent;
+    height: 2.9rem;
+    width: 2.9rem;
+    border-radius: 0.3rem;
+    flex: none;
+  }
+  button:not([hidden]) {
+    display: grid;
+    place-items: center;
+  }
+  button[data-copied] .copy,
+  button:not([data-copied]) .tick {
+    display: none;
+  }
+  button[data-copied] {
+    color: var(--sage);
+  }
+  .feedback {
+    position: absolute;
+    right: 0;
+    bottom: 100%;
+    margin-bottom: 0.25rem;
+    font-size: 0.96rem;
+    color: var(--ink);
+    background: var(--lifted);
+    border-radius: 0.34rem;
+  }
+  .feedback:not(:empty) {
+    padding: 0.3rem 0.6rem;
+  }
+  @container front (width < 20rem) {
+    .command {
+      flex-direction: column;
+    }
+    .command pre {
+      width: 100%;
+      padding: 0.55rem;
+    }
+    button {
+      align-self: flex-end;
+      margin: 0.25rem;
+    }
+  }
+  @media (hover: hover) and (pointer: fine) {
+    button:hover {
+      color: var(--ink);
+      background: var(--lifted);
+    }
+  }
+</style>

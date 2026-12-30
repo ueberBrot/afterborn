@@ -1,0 +1,156 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct SearchHit { name: str, repo: str }
+
+@derive(std.Json)
+pub struct SearchResult {
+    kind: str = "provider",
+    provider: str,
+    pages: u64 = 0,
+    truncated: bool = false,
+    entries: Vec<SearchHit> = [],
+}
+
+priv fn member(row: std.json.Value, field_name: str) -> std.json.Value fails { Fault } {
+    row.get(field_name) catch { _ => fail provider_error() }
+}
+
+priv fn remote_field(row: std.json.Value, key: str) -> str fails { Fault } {
+    let .Some(value) = member(row, key)?.as_str() else { fail provider_error() }
+    if !printable(value, 4096) { fail provider_error() }
+    value
+}
+
+priv fn public_locator(url: str) -> str fails { Fault } {
+    if !url.starts_with("https://") { fail provider_error() }
+    let pieces = std.text.splitn(url[8..url.len()].clone(), "/", 2)
+    if pieces.len() != 2 { fail provider_error() }
+    let authority = pieces[0].split("@")
+    let safe = "https://${authority[authority.len()-1]}/${pieces[1]}"
+    let protocol = transport(safe) catch { _ => fail provider_error() }
+    if protocol != "https" { fail provider_error() }
+    safe
+}
+
+priv fn bitbucket_clone(row: std.json.Value) -> str fails { Fault } {
+    let .List { items } = member(member(row, "links")?, "clone")? else { fail provider_error() }
+    for i in 0..items.len() {
+        let name = remote_field(items[i], "name")?
+        if name == "https" || name == "http" { return remote_field(items[i], "href")? }
+    }
+    fail provider_error()
+}
+
+priv fn repository_hit(provider: str, row: std.json.Value) -> SearchHit fails { Fault } {
+    let name = match provider {
+        "gitlab" => remote_field(row, "path_with_namespace")?,
+        "bitbucket-dc" => "${remote_field(member(row, "project")?, "key")?}/${remote_field(row, "slug")?}",
+        "azure" => "${remote_field(member(row, "project")?, "name")?}/${remote_field(row, "name")?}",
+        _ => remote_field(row, "full_name")?,
+    }
+    let locator = match provider {
+        "gitlab" => remote_field(row, "http_url_to_repo")?,
+        "bitbucket" | "bitbucket-dc" => bitbucket_clone(row)?,
+        "azure" => remote_field(row, "remoteUrl")?,
+        _ => remote_field(row, "clone_url")?,
+    }
+    SearchHit { name: move name, repo: public_locator(locator)? }
+}
+
+priv fn repository_rows(provider: str, body: std.json.Value) -> std.json.Value fails { Fault } {
+    match provider {
+        "gitlab" => body.clone(),
+        "github" => member(body, "items")?,
+        "bitbucket" | "bitbucket-dc" => member(body, "values")?,
+        "azure" => member(body, "value")?,
+        _ => member(body, "data")?,
+    }
+}
+
+priv fn cloud_next(body: std.json.Value, current: u64, size: u64) -> (u64, bool) {
+    let next = body.get("next") ?? std.json.Value.Null
+    if next.is_null() { return (0, false) }
+    let .Some(link) = next.as_str() else { return (0, true) }
+    let url = std.url.parse(link) catch { std.Malformed { .. } => return (0, true) }
+    let .Some(query) = url.query else { return (0, true) }
+    let offset: u64 = 0
+    let number: u64 = 0
+    let seen_size = false
+    while offset < query.len() {
+        let param = std.url.next_param(query, mut offset) catch {
+            std.NotFound { .. } => return (0, true),
+            std.Malformed { .. } => return (0, true),
+        }
+        if param.key == "page" && number == 0 {
+            number = std.num.parse_u64(param.value) ?? 0
+            if number <= current || number > 2_147_483_647 { return (0, true) }
+        } else if param.key == "pagelen" && !seen_size {
+            if (std.num.parse_u64(param.value) ?? 0) != size { return (0, true) }
+            seen_size = true
+        } else if param.key != "q" && param.key != "sort" && param.key != "fields" {
+            return (0, true)
+        }
+    }
+    (number, number == 0)
+}
+
+priv fn next_offset(provider: str, page: ProviderPage, body: std.json.Value, offset: u64, count: u64) -> Option<u64> fails { Fault } {
+    if provider == "azure" { return .None }
+    if provider == "bitbucket-dc" {
+        let .Some(last) = member(body, "isLastPage")?.as_bool() else { fail provider_error() }
+        if last { return .None }
+        let .Some(next) = member(body, "nextPageStart")?.as_u64() else { fail provider_error() }
+        if next <= offset || next > 2_147_483_647 { fail provider_error() }
+        return .Some(next)
+    }
+    let more = if provider == "github" {
+        let .Some(total) = member(body, "total_count")?.as_u64() else { fail provider_error() }
+        offset+count < total
+    } else {
+        let total = std.num.parse_u64(page.header("x-total-count")) ?? 0
+        !page.header("x-next-page").is_empty() || page.header("link").contains("rel=\"next\"") || offset+count < total
+    }
+    if more { .Some(offset+count) } else { .None }
+}
+
+pub fn discover(d: Discovery, secret: str = "") -> Reply needs { Provider } fails { Fault } {
+    let result = SearchResult { provider: d.provider.clone() }
+    let seen: Set<str> = Set.new()
+    let offset: u64 = 0
+    let number: u64 = 1
+    let text = "Repositories on ${quote(d.host)}"
+    loop {
+        result.pages += 1
+        let page = Provider.get(d.endpoint(number, offset))?
+        page.ensure_success()?
+        let body = std.json.Value.parse(page.body) catch { _ => fail provider_error() }
+        if d.provider == "github" && (member(body, "incomplete_results")?.as_bool() ?? true) { result.truncated = true }
+        let .List { items } = repository_rows(d.provider, body)? else { fail provider_error() }
+        if items.len() > 10_000 { fail provider_error() }
+        for i in 0..items.len() {
+            let hit = repository_hit(d.provider, items[i])?
+            if d.provider == "azure" && !std.text.ascii_lower_str(remote_field(items[i], "name")?).contains(std.text.ascii_lower_str(d.query)) { continue }
+            if !secret.is_empty() && (hit.name.contains(secret) || hit.repo.contains(secret)) { fail provider_error() }
+            if !seen.insert(hit.repo.clone()) { continue }
+            if result.entries.len() == d.limit { result.truncated = true; break }
+            text.push("\n  ${quote(hit.name)}  ${quote(hit.repo)}")
+            result.entries.push(move hit)
+        }
+        if d.provider == "bitbucket" {
+            let (next, partial) = cloud_next(body, number, std.num.min(d.limit, 50))
+            if partial { result.truncated = true }
+            if next == 0 { break }
+            number = next
+        } else {
+            let .Some(next) = next_offset(d.provider, page, body, offset, items.len())? else { break }
+            if next == offset { result.truncated = true; break }
+            offset = next
+            number += 1
+        }
+        if result.entries.len() >= d.limit || result.pages >= 8 { result.truncated = true; break }
+    }
+    if result.entries.is_empty() { text.push("\n  No matching repositories.") }
+    if result.truncated { text.push("\nShowing a partial result. Narrow the query or increase --limit up to 100.") }
+    Reply { text: move text, data: std.json.encode(result) }
+}
