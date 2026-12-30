@@ -50,10 +50,16 @@ describe("required CI jobs", () => {
 
     await expect(verify([...jobs, current])).resolves.toBeUndefined();
 
-    for (const { id } of targets) {
+    for (const { id, platform } of targets) {
       expect(required).toContain(`Build (${id})`);
-      expect(required).toContain(`Test (${id})`);
       expect(required).toContain(`Install (${id})`);
+
+      const shards =
+        platform === "darwin" ? ["1/4", "2/4", "3/4", "4/4"] : ["1/1"];
+
+      for (const shard of shards) {
+        expect(required).toContain(`Test (${id}, ${shard})`);
+      }
     }
 
     const requests: string[] = [];
@@ -70,6 +76,11 @@ describe("required CI jobs", () => {
 
   it.for([
     ["missing runner", jobs.slice(0, -1), "Re-run all jobs"],
+    [
+      "missing CLI shard",
+      jobs.filter(({ name }) => name !== "Test (macos-arm64, 3/4)"),
+      "Missing jobs: Test (macos-arm64, 3/4)",
+    ],
     ["partial retry", jobs.slice(-1), "Re-run all jobs"],
     ["duplicate name", [...jobs, { ...first, id: 99 }], "Duplicate job"],
     [

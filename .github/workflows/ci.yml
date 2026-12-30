@@ -97,11 +97,34 @@ jobs:
           compression-level: 0
 
   test:
-    name: Test (${{ matrix.id }})
+    name: Test (${{ matrix.id }}, ${{ matrix.shard }})
     needs: build
-    strategy: *targets
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: macos-arm64
+            runner: macos-15
+            shard: 1/4
+          - id: macos-arm64
+            runner: macos-15
+            shard: 2/4
+          - id: macos-arm64
+            runner: macos-15
+            shard: 3/4
+          - id: macos-arm64
+            runner: macos-15
+            shard: 4/4
+          - id: linux-arm64
+            runner: ubuntu-24.04-arm
+            shard: 1/1
+          - id: linux-x86_64
+            runner: ubuntu-24.04
+            shard: 1/1
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
+    env:
+      AFTERBORN_TESTED_PROGRAM: ${{ github.workspace }}/afterborn
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,10 +149,10 @@ jobs:
       - name: Verify the CLI examples
         if: matrix.id == 'linux-x86_64'
         run: bun run vp run site:examples
-        env: &tested-program
-          AFTERBORN_TESTED_PROGRAM: ${{ github.workspace }}/afterborn
-      - run: bun run vp run test:cli
-        env: *tested-program
+      - name: Run CLI tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bun run vp run test:cli --shard="$SHARD"
 
   package:
     name: Package

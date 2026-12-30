@@ -16,15 +16,22 @@ const laterJobs = new Set([
   "Publish archives",
 ]);
 
+export const testMatrix = targets.flatMap(({ id, runner, platform }) => {
+  const count = platform === "darwin" ? 4 : 1;
+
+  return Array.from({ length: count }, (_, index) => ({
+    id,
+    runner,
+    shard: `${index + 1}/${count}`,
+  }));
+});
+
 export const required = [
   "Check",
   "Protocol",
   "Package",
-  ...targets.flatMap(({ id }) => [
-    `Build (${id})`,
-    `Test (${id})`,
-    `Install (${id})`,
-  ]),
+  ...targets.flatMap(({ id }) => [`Build (${id})`, `Install (${id})`]),
+  ...testMatrix.map(({ id, shard }) => `Test (${id}, ${shard})`),
 ];
 
 const jobsPage = z.object({
