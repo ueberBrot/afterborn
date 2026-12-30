@@ -127,12 +127,16 @@ export default defineConfig({
       semguard: "semguard check --no-server",
       fallow: "fallow dead-code --no-cache",
       deps: "taze",
-      setup: [
-        "blood pkg fetch",
-        "node scripts/openssl.ts",
-        checkPins,
-        "blood run -- doctor --json",
-      ],
+      setup: {
+        command: "blood run -- doctor --json",
+        dependsOn: ["setup:build"],
+      },
+      "setup:build": {
+        command: checkPins,
+        dependsOn: ["setup:packages", "setup:tls"],
+      },
+      "setup:packages": "blood pkg fetch",
+      "setup:tls": "node scripts/openssl.ts",
       test: [
         "vp run test:blood",
         "vp run test:native",

@@ -78,9 +78,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-typescript
       - *install-blood
-      - run: blood pkg fetch
-      - run: node scripts/openssl.ts
-      - run: bun scripts/pins.ts
+      - name: Fetch Blood packages and build OpenSSL in parallel
+        run: bun run vp run setup:build
       - run: bun run vp run test:blood
       - run: bun run vp run test:native
       - name: Build and verify the native archive
