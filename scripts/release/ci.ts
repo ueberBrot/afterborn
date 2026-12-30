@@ -41,6 +41,8 @@ const jobsPage = z.object({
       id: z.number().int().positive(),
       run_id: z.number().int().positive(),
       run_attempt: z.number().int().positive().optional(),
+      created_at: z.iso.datetime({ offset: true }),
+      completed_at: z.iso.datetime({ offset: true }).nullable(),
       head_sha: z.string(),
       name: z.string(),
       status: z.string(),
@@ -95,6 +97,11 @@ const matchJobs = (run: Run, jobs: Job[]) => {
     );
     assert.equal(job.status, "completed", `${job.name} did not finish`);
     assert.equal(job.conclusion, "success", `${job.name} was not successful`);
+    assert.ok(
+      job.completed_at !== null &&
+        Date.parse(job.completed_at) >= Date.parse(job.created_at),
+      `${job.name} did not finish in this attempt. Re-run all jobs to rebuild the complete set.`
+    );
   }
 
   const missing = required.filter((name) => !actual.has(name));
