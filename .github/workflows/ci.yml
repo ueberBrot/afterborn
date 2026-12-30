@@ -31,6 +31,8 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: bun run vp run check
+      - name: Run property tests on the Blood VM
+        run: bun run vp run test:vm
       - name: Verify downloads and both site paths
         run: bun run vp run site:static
 
@@ -79,13 +81,11 @@ jobs:
       - *install-blood
       - name: Fetch Blood packages and build OpenSSL in parallel
         run: bun run vp run setup:build
-      - run: bun run vp run test:blood
-      - run: bun run vp run test:native
-      - name: Build and verify the native archive
+      - name: Run native tests and build the verified archive in parallel
         id: bundle
         run: |
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
-          bun run vp run archive:release
+          bun run vp run archive:ci
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.id }}-${{ github.sha }}-${{ github.run_attempt }}

@@ -11,6 +11,7 @@ import { defineConfig } from "vite-plus";
 
 const plugins = selectJsPlugins(["sonarjs"]);
 const checkPins = "bun scripts/pins.ts";
+const testTls = "node --test test/release/openssl.ts";
 const site = "apps/site";
 
 const toolFolders = [
@@ -101,6 +102,10 @@ export default defineConfig({
         "vp fmt apps/site/src/story.json",
       ],
       "archive:release": "node scripts/release/archive.ts",
+      "archive:ci": {
+        command: testTls,
+        dependsOn: ["archive:release", "test:native"],
+      },
       "pack:release": "node scripts/release/pack.ts",
       "test:install": "node test/release/install.ts",
       "plan:release": "node scripts/release/intent.ts",
@@ -139,16 +144,15 @@ export default defineConfig({
       "setup:packages": "blood pkg fetch",
       "setup:tls": "node scripts/openssl.ts",
       test: [
-        "vp run test:blood",
+        "vp run test:vm",
         "vp run test:native",
+        testTls,
         "vp run test:spec",
         "vp run test:cli",
       ],
-      "test:blood": "BLOOD_TEST_TIMEOUT_MS=240000 blood test",
-      "test:native": [
-        "node --test test/release/openssl.ts",
-        "blood test --engine native",
-      ],
+      "test:vm":
+        "BLOOD_TEST_TIMEOUT_MS=240000 blood test --engine vm --tag property",
+      "test:native": "BLOOD_TEST_TIMEOUT_MS=240000 blood test --engine native",
       "test:cli": "vp test run",
       "refresh:schemas": [
         "bun test/schemas.ts --write",

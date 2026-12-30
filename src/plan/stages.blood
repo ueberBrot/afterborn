@@ -102,6 +102,7 @@ pub fn merge_reasons(data: str, stages: Vec<Stage>) -> Map<str, str> fails { Fau
     staged
 }
 
+@tag("property")
 test "review hashes ignore only conflict entries across tree and index formats" {
     verify.property(seed: 2164, trials: 192) { mut t =>
         let length: u64 = if t.bool() { 40 } else { 64 }
@@ -125,6 +126,7 @@ test "review hashes ignore only conflict entries across tree and index formats" 
     }
 }
 
+@tag("property")
 test "Git stage order never changes the unique conflict set or the side labels" {
     verify.property(seed: 2165, trials: 128) { mut t =>
         let length: u64 = if t.bool() { 40 } else { 64 }

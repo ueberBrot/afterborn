@@ -6,6 +6,7 @@ priv fn merge_document(format: str, port: u64, note: u64, eol: str) -> str {
     "user$sep\"$note\"${eol}port$sep$port  # local$eol"
 }
 
+@tag("property")
 test "three way key decisions preserve syntax and user values in each format" {
     verify.property(seed: 2161, trials: 144) { mut t =>
         let base = t.pick(5)
@@ -32,6 +33,7 @@ test "three way key decisions preserve syntax and user values in each format" {
     }
 }
 
+@tag("property")
 test "independent managed blocks commute and keep the original line endings" {
     verify.property(seed: 2162, trials: 128) { mut t =>
         let app = Ownership { path: "env", source: "app", strategy: "managed-block", start: "# a", end: "# /a" }
@@ -48,6 +50,7 @@ test "independent managed blocks commute and keep the original line endings" {
     }
 }
 
+@tag("property")
 test "append ownership removes only unique introduced lines and replay is idempotent" {
     verify.property(seed: 2163, trials: 160) { mut t =>
         let user = "user-${t.draw<u64>()}"
