@@ -69,6 +69,7 @@ export default defineConfig({
     },
   },
   run: {
+    bail: false,
     cache: false,
     tasks: {
       build: [
