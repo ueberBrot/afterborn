@@ -1,0 +1,294 @@
+namespace afterborn
+
+pub fn base_unavailable() -> Fault {
+    problem(5, "BASE_UNAVAILABLE", "Restore the exact locked inputs or re-enroll using a known pristine baseline.")
+}
+
+pub fn prepare_store(store: str, p: Project) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let format = git(p.root, ["rev-parse", "--show-object-format"])?
+    init_repo(store, format)?
+    let objects = git(p.root, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])?
+    if !objects.starts_with("/") || objects.contains("\n") || objects.contains("\r") { fail unsafe_path() }
+    write_new("$store/.git/objects/info/alternates", "$objects\n", 384)?
+    ensure_distinct(p.lock.files)?
+}
+
+priv fn restore_pinned(store: str, p: Project, pin: Pin, offline: bool)
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let lease = repository(p.root, pin.source, offline, p.access)?
+    defer lease.release()
+    let dir = lease.dir.clone()
+    let opts = RenderOptions { historical: true, root: p.root.clone() }
+    opts.recover_rules(p.lock, pin)
+    if !pin.tasks.is_empty() { opts.pristine = pristine_cache(p.root, p.lock)? }
+    let plain = pin.source.kind == "directory" && pin.source.renderer == "plain"
+    let layouts: Vec<SnapshotLayout> = if plain { [.Current, .LegacyNames, .LegacyModes] } else { [.Current] }
+    for layout in layouts {
+        let rendered = render_source(store, dir, pin.source, .Some(pin.clone()), opts, layout) catch {
+            Fault { status: 5, .. } if plain && layout is .Current => continue,
+            std.sys.IoError { .. } if plain && layout is .Current => continue,
+            _ => ?,
+        }
+        if only_missing_outputs(pin, rendered.pin) { fail missing_prepared() }
+        if rendered.pin == pin { lease.verify()?; return }
+    }
+    fail base_unavailable()
+}
+
+priv fn pristine_cache(root: str, lock: Lock) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let origins = [pin.source.repo.clone() for pin in lock.sources]
+    let local = for origin in origins {
+        if !transport(origin)?.is_empty() { break false }
+    } else { true }
+    let id = cache_partition(std.json.encode(origins), local)
+    let folder = cache_folder("pristine-v1", root)?
+    private_dir("$folder/$id")?
+    "$folder/$id"
+}
+
+priv fn retain_blobs(folder: str, tree: str, blobs: Vec<Blob>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in blobs {
+        let id = blob_digest(file.bytes, tree.len())
+        std.sys.Fs.write_atomic("$folder/$id", file.bytes)?
+    }
+}
+
+priv fn retains_pristine(lock: Lock) -> bool fails { Fault } {
+    for pin in lock.sources {
+        if !lock.owners.is_empty() || !pin.tasks.is_empty() || pin.source.kind == "directory" || !transport(pin.source.repo)?.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn retain_candidate(root: str, store: str, lock: Lock)
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if !retains_pristine(lock)? { return }
+    let folder = pristine_cache(root, lock)?
+    let blobs = load_tree(store, lock.pristine_tree, ".")?
+    retain_blobs(folder, lock.pristine_tree, blobs)?
+    let parts = part_records(lock)
+    if !parts.is_empty() {
+        let tree = write_index(store, parts)?
+        retain_blobs(folder, tree, load_tree(store, tree, ".")?)?
+    }
+}
+
+priv fn import_blobs(store: str, records: Vec<Record>, folder: str, legacy: str, limit: u64) -> bool
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if records.is_empty() { return true }
+    let missing = missing_blobs(store, records)?
+    let args: Vec<str> = ["hash-object", "--no-filters", "-w", "--"]
+    let remaining = limit
+    let read_budget = limit * 2
+    let imported: u64 = 0
+    let folders = [folder.clone(), legacy.clone()]
+    for id in missing.items_view() {
+        for dir in folders {
+            if dir.is_empty() { continue }
+            let path = "$dir/$id"
+            let .Some(info) = optional_stat(path)? else { continue }
+            if info.kind != .File || info.len > 67_108_864 || info.len > remaining || info.len > read_budget { continue }
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, info.len)?
+            read_budget -= bytes.len()
+            if !blob_matches(bytes, id) { continue }
+            remaining -= bytes.len()
+            if dir != folder { std.sys.Fs.write_atomic("$folder/$id", bytes)? }
+            args.push("$folder/$id")
+            imported += 1
+            if args.len() == 132 {
+                let _ = git(store, move args)?
+                args = ["hash-object", "--no-filters", "-w", "--"]
+            }
+            break
+        }
+    }
+    if args.len() > 4 { let _ = git(store, move args)? }
+    imported == missing.len()
+}
+
+priv fn import_pristine(store: str, lock: Lock, folder: str, legacy: str, limit: u64) -> bool
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let files = import_blobs(store, lock.files, folder, legacy, limit)?
+    let parts = import_blobs(store, part_records(lock), folder, legacy, limit)?
+    files && parts
+}
+
+priv fn restore_pristine(store: str, p: Project, folder: str) -> bool
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let origins = [pin.source.repo.clone() for pin in p.lock.sources]
+    let base = std.path.parent(folder) catch { _ => fail private_cache() }
+    let legacy = "$base/${legacy_partition(std.json.encode(origins))}"
+    if legacy == folder || !cache_dir(legacy)? { legacy = "" }
+    if !import_pristine(store, p.lock, folder, legacy, 268_435_456)? { return false }
+    verify_shared(store, p.lock)?
+    if write_index(store, p.lock.files)? != p.lock.pristine_tree { fail invalid_lock() }
+    validate_links(load_tree(store, p.lock.pristine_tree, ".")?)?
+    true
+}
+
+pub fn verify_base(store: str, p: Project, offline: bool = true) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let existing: Option<str> = try {
+        let parts = part_records(p.lock)
+        if !parts.is_empty() { let _ = write_index(store, parts)? }
+        let tree = write_index(store, p.lock.files)?
+        let blobs = load_tree(store, tree, ".")?
+        validate_links(blobs)?
+        .Some(tree)
+    } catch {
+        Fault { status: 6, .. } => .None,
+        _ => ?,
+    }
+    if existing is .Some(tree) {
+        if tree != p.lock.pristine_tree { fail invalid_lock() }
+        verify_shared(store, p.lock)?
+        return
+    }
+    let cache = ""
+    if retains_pristine(p.lock)? {
+        cache = pristine_cache(p.root, p.lock)?
+        let restored = restore_pristine(store, p, cache) catch {
+            Fault { status: 6, .. } => false,
+            _ => ?,
+        }
+        if restored { return }
+    }
+    let inputs = pristine_inputs(p.lock)
+    let absent = missing_blobs(store, inputs)?
+    let missing: Set<str> = Set.new()
+    for file in inputs {
+        if absent.contains(file.blob) { let _ = missing.insert(file.owner.clone()) }
+    }
+    for pin in p.lock.sources {
+        if !missing.contains(pin.source.id) { continue }
+        let refresh = !offline && !transport(pin.source.repo)?.is_empty()
+        restore_pinned(store, p, pin, true) catch {
+            Fault { status: 130, .. } => fail interrupted(),
+            Fault { code: "MCP_SCOPE", .. } => fail outside_scope(),
+            Fault { code: "TASK_BASE_MISSING", .. } => fail missing_prepared(),
+            Fault { status: 6, .. } if refresh => {
+                restore_pinned(store, p, pin, false) catch {
+                    Fault { status: 130, .. } => fail interrupted(),
+                    Fault { code: "MCP_SCOPE", .. } => fail outside_scope(),
+                    Fault { code: "TASK_BASE_MISSING", .. } => fail missing_prepared(),
+                    _ => fail base_unavailable(),
+                }
+            }
+            _ => fail base_unavailable(),
+        }
+    }
+    let restored = try {
+        verify_shared(store, p.lock)?
+        let tree = write_index(store, p.lock.files)?
+        if tree != p.lock.pristine_tree { fail base_unavailable() }
+        let blobs = load_tree(store, tree, ".")?
+        validate_links(blobs)?
+        blobs
+    } catch {
+        Fault { status: 130, .. } => fail interrupted(),
+        _ => fail base_unavailable(),
+    }
+    if !cache.is_empty() {
+        retain_blobs(cache, p.lock.pristine_tree, restored)?
+        let parts = part_records(p.lock)
+        if !parts.is_empty() {
+            let tree = write_index(store, parts)?
+            retain_blobs(cache, tree, load_tree(store, tree, ".")?)?
+        }
+    }
+}
+
+pub fn verify_project(p: Project) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("afterborn-check-")?
+    defer temp.close()?
+    let store = temp.path()
+    prepare_store(store, p)?
+    verify_controls(store, p)?
+    verify_base(store, p)?
+}
+
+pub fn verify_controls(store: str, p: Project) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let desired = manifest(p.config)?
+    let current = manifest_id(store, desired)?
+    let legacy = "format = 1\n"
+    for pin in p.lock.sources { legacy.push(pin.source.toml_block()) }
+    if desired.sources != [pin.source.clone() for pin in p.lock.sources] || desired.owners != p.lock.owners ||
+        control_text("${p.root}/afterborn.lock")? != p.accepted ||
+        (current != p.lock.manifest && (!p.lock.owners.is_empty() || blob_id(store, legacy)? != p.lock.manifest)) {
+        fail problem(3, "DRIFT", "The manifest or working lock differs from the accepted baseline.")
+    }
+    for pin in p.lock.sources {
+        if !pin.source.recipe.is_empty() {
+            let inputs = RenderOptions { root: p.root.clone() }
+            if blob_id(store, recipe_text(store, pin.source, inputs, pin)?)? != pin.recipe_blob {
+                fail problem(3, "DRIFT", "The project recipe differs from the accepted baseline.")
+            }
+        }
+    }
+}
+
+priv fn missing_blobs(store: str, files: Vec<Record>) -> Set<str> needs { std.sys.Host } fails { Fault } {
+    let requests = std.bytes.Bytes.new()
+    for entry in files { requests.push_str("${entry.blob}\n") }
+    let rows = git_input(store, ["cat-file", "--batch-check=%(objecttype)"], requests.view_of())?.lines()
+    if rows.len() != files.len() { fail base_unavailable() }
+    let result: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        if rows[i] != "blob" { let _ = result.insert(files[i].blob.clone()) }
+    }
+    result
+}
+
+pub fn check_inventory_limits(store: str, lock: Lock) needs { std.sys.Host } fails { Fault } {
+    if lock.files.len() > 100_000 { fail problem(5, "FILE_LIMIT", "Limit the combined project to 100,000 generated files.") }
+    let input = std.bytes.Bytes.new()
+    for entry in lock.files { input.push_str("${entry.blob}\n") }
+    let rows = git_input(store, ["cat-file", "--batch-check=%(objectsize)"], input.view_of())?.lines()
+    if rows.len() != lock.files.len() { fail base_unavailable() }
+    let remaining: u64 = 268_435_456
+    for size in rows {
+        let n = std.num.parse_u64(size) catch { _ => fail base_unavailable() }
+        if n > remaining || n > 67_108_864 {
+            fail problem(5, "SIZE_LIMIT", "The combined baseline exceeds 256 MiB or a single file exceeds 64 MiB. Use a smaller subtree.")
+        }
+        remaining -= n
+    }
+}
+
+test "a full pristine tree leaves a separate budget for list contributions and imports through misses" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("afterborn-import-")?
+        defer temp.close()?
+        let store = temp.path()
+        init_repo(store, "sha1")?
+        let ordinary = blob_digest("123456", 40)
+        let normalized = blob_digest("a\n", 40)
+        let raw = blob_digest("a\na\n", 40)
+        let files: Vec<Record> = [
+            Record { path: "file", origin: "file", owner: "app", mode: "100644", blob: ordinary.clone() },
+            Record { path: "tools", origin: "tools", owner: "app", mode: "100644", blob: normalized.clone(),
+                parts: [Contribution { owner: "app", origin: "tools", blob: raw.clone() }] },
+        ]
+        let lock = Lock { manifest: "", pristine_tree: "", sources: [], files: move files }
+        let legacy = "$store/legacy"
+        private_dir(legacy)?
+        write_new("$store/$ordinary", "000000", 384)?
+        write_new("$legacy/$ordinary", "123456", 384)?
+        write_new("$store/$normalized", "a\n", 384)?
+        write_new("$store/$raw", "a\na\n", 384)?
+        assert import_pristine(store, lock, store, legacy, 8)?
+        assert read_text("$store/$ordinary")? == "123456"
+        assert missing_blobs(store, lock.files)?.is_empty()
+        assert missing_blobs(store, part_records(lock))?.is_empty()
+        let other = std.r#test.TempDir.with_prefix("afterborn-partial-")?
+        defer other.close()?
+        init_repo(other.path(), "sha1")?
+        std.sys.Fs.remove("$store/$normalized")?
+        assert !import_pristine(other.path(), lock, store, "", 8)?
+        let missing = missing_blobs(other.path(), lock.files)?
+        assert missing.len() == 1 && missing.contains(normalized)
+        assert missing_blobs(other.path(), part_records(lock))?.is_empty()
+    }
+}

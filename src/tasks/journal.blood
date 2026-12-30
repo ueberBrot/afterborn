@@ -1,0 +1,130 @@
+namespace afterborn
+
+pub const RECORDED_REPORT_FAILURE: str = "Afterborn recorded the failed report. This task cannot run again for this revision."
+
+priv fn task_recovery() -> Fault {
+    problem(7, "TASK_UNCERTAIN", "The report may have been written. Inspect the destination and run afterborn task status. Do not repeat the operation.")
+}
+
+pub fn task_recorded() -> Fault {
+    problem(5, "TASK_RECORDED", "Afterborn already recorded this task for this revision. Run afterborn task status to inspect its outcome.")
+}
+
+@derive(std.Json)
+pub struct TaskReceipt {
+    operation: str,
+    head: str,
+    view: TaskReview,
+    digest: str = "",
+}
+
+pub fn task_log(ws: Workspace) -> str { "${ws.common}/afterborn-tasks-v1" }
+
+pub fn operation_id(pin: Pin, task: TemplateTask) -> str {
+    task_hash("post-v1\0${pin.source.id}\0${pin.source.repo}\0${pin.revision}\0${task.id}")
+}
+
+pub fn read_receipt(dir: str, id: str) -> Option<TaskReceipt> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if id.len() != 64 || !git_oid(id) { fail task_recovery() }
+    let path = "$dir/$id.json"
+    if optional_stat(path)?.is_none() { return .None }
+    let text = read_text(path)?
+    let item = std.json.decode<TaskReceipt>(text) catch { _ => fail task_recovery() }
+    if item.operation != id || item.view.task.phase != "post" || !git_oid(item.head) ||
+        !"unknown failed completed acknowledged".split(" ").contains(item.view.state) ||
+        std.json.encode(item) != text { fail task_recovery() }
+    .Some(move item)
+}
+
+pub fn TaskReceipt.record(item: TaskReceipt, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable("$dir/${item.operation}.json", std.json.encode(item), .Stable)?
+}
+
+pub fn TaskReceipt.acknowledgement(item: TaskReceipt, root: str) -> str {
+    task_hash("inspected-v1\0$root\0${std.json.encode(item)}")
+}
+
+pub fn begin_report(dir: str, operation: str, head: str, job: TaskJob) -> TaskReceipt
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if read_receipt(dir, operation)? is .Some(earlier) {
+        if earlier.view.state == "unknown" { fail task_recovery() }
+        fail task_recorded()
+    }
+    let view = job.view.clone()
+    view.state = "unknown"
+    view.approval = ""
+    let receipt = TaskReceipt { operation: operation.clone(), head: head.clone(), view: move view }
+    receipt.record(dir)?
+    receipt
+}
+
+priv fn write_report(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+}
+
+pub fn report_parent(dest: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let parent = std.path.parent(dest) catch { _ => fail unsafe_path() }
+    if std.sys.Fs.resolve(parent)? != parent { fail stale() }
+    let stat = std.sys.Fs.lstat(parent)?
+    if stat.kind != .Dir { fail stale() }
+    identity(stat)
+}
+
+pub fn finish_report(dir: str, move receipt: TaskReceipt, text: str, parent: str) -> TaskReview
+    needs { std.sys.Fs } fails { Fault } {
+    let current = report_parent(receipt.view.destination) catch { _ => fail task_recovery() }
+    if current != parent { fail task_recovery() }
+    write_report(receipt.view.destination, text) catch { _ => fail task_recovery() }
+    receipt.view.state = "completed"
+    receipt.digest = task_hash(text)
+    receipt.record(dir) catch { _ => fail task_recovery() }
+    receipt.view.clone()
+}
+
+pub fn run_report(dir: str, operation: str, head: str, job: TaskJob, parent: str) -> TaskReview
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let receipt = begin_report(dir, operation, head, job)?
+    let result = evaluate_task(job) catch {
+        err => {
+            receipt.view.state = "failed"
+            receipt.record(dir) catch { _ => fail task_recovery() }
+            if err.code == "TASK_FAILED" { fail problem(5, err.code, RECORDED_REPORT_FAILURE) }
+            fail err
+        }
+    }
+    finish_report(dir, move receipt, result, parent)?
+}
+
+test "a durable report cannot replay when a crash hides the completion record" {
+    for with_output in [true, false] {
+        for seed in 0u64..std.sim.CUT_CRASH_SEEDS {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let dir = "/reports"
+                std.sys.Fs.create_dir(dir)?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+                let code = "return input"
+                let task = TemplateTask { id: "report", phase: "post", input: "data", output: "result", script_hash: task_hash(code), input_hash: task_hash("input") }
+                let review = TaskReview { source: "app", task: move task, state: "ready", destination: "/result", approval: task_hash("approve") }
+                let job = TaskJob { view: move review, input: "input", code: code.clone() }
+                let id = task_hash("operation")
+                let head = task_hash("before")
+                let _ = begin_report(dir, id, head, job)?
+                if with_output { write_report("/result", "input")? }
+                std.sim.Disk.crash(seed)
+                let refused = try { let _ = begin_report(dir, id, head, job)?; "" } catch {
+                    Fault { code, .. } => code,
+                    std.sys.IoError { .. } => "IO_ERROR",
+                }
+                assert refused == "TASK_UNCERTAIN"
+                assert optional_stat("/result")?.is_some() == with_output
+            }
+        }
+    }
+}

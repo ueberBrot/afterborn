@@ -1,0 +1,55 @@
+namespace afterborn
+
+priv fn toml_path(keys: Vec<str>) -> str fails { Fault } {
+    let path = std.bytes.Bytes.new()
+    toml.write_toml_key_path(mut path, keys)
+    path.to_str() catch { _ => fail bad_structure() }
+}
+
+pub fn toml_field(text: str, keys: Vec<str>) -> Option<KeyValue> fails { Fault } {
+    let doc = toml.parse(text) catch { _ => fail bad_structure() }
+    let value = doc.clone()
+    for key in keys {
+        if !(value is .Table { .. }) { fail bad_structure() }
+        let .Some(item) = value.get(key) else { return .None }
+        value = item.clone()
+    }
+    let parsed = toml.parse_cst_bytes_with(text, .V1_0) catch { _ => fail bad_structure() }
+    for section in parsed.sections {
+        if section.kind == .ArrayTable { continue }
+        let prefix = [part.key.clone() for part in section.addr]
+        for item in section.items {
+            let .Entry { entry } = item else { continue }
+            if entry.keys.len() + prefix.len() != keys.len() { continue }
+            let path = prefix.clone()
+            for part in entry.keys { path.push(part.name.clone()) }
+            if path == keys {
+                let raw = text[entry.value_span.start..entry.value_span.end].clone()
+                return .Some(KeyValue { raw: move raw, encoded: toml.encode_json(value, true) })
+            }
+        }
+    }
+    fail bad_structure()
+}
+
+pub fn toml_edit(text: str, keys: Vec<str>, target: Option<KeyValue>) -> str fails { Fault } {
+    let path = toml_path(keys)?
+    if target is .Some(value) {
+        return toml.set_value_with(text, path, value.raw, .V1_0) catch { _ => fail bad_structure() }
+    }
+    toml.delete_path_with(text, path, false, .V1_0) catch { _ => fail bad_structure() }
+}
+
+test "TOML uses the incoming spelling at the old value span" {
+    let rules: Vec<Ownership> = [Ownership { path: "a.toml", source: "app", strategy: "deep-merge", keys: ["api.port", "list"] }]
+    let old = "[api]\nport=80\n"
+    let local = "# deployment\nteam='me'\n[api]  # comment\n  port  =  80   # my port\n"
+    let next = "list=[1, 2, 3]\n[api]\nport=8_080\n"
+    let out = merge_keys(.Some(old.clone()), local, .Some(next.clone()), rules, "")?
+    assert out.contains("team='me'")
+    assert out.contains("list = [1, 2, 3]")
+    assert out.ends_with("[api]  # comment\n  port  =  8_080   # my port\n")
+    let removed = merge_keys(.Some(next.clone()), out, .Some(old.clone()), rules, "")?
+    assert !removed.contains("list")
+    assert removed.contains("  port  =  80   # my port")
+}

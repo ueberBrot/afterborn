@@ -1,0 +1,346 @@
+---
+import { Image } from "astro:assets";
+
+import moth from "../assets/moth.png";
+import { docs } from "../links.ts";
+import { ci } from "../story.json";
+import Command from "./Command.astro";
+---
+
+<section class="wrap starters" id="templates">
+  <div class="opener">
+    <h2>What are you starting from?</h2>
+    <p>
+      Afterborn can follow a whole repository, a subdirectory, or an existing
+      template. Choose a starting point to see the first command.
+    </p>
+  </div>
+  <div class="options">
+    <details name="starting-point" open>
+      <summary>A Git repository</summary>
+      <p>
+        Take one directory from a larger repository. Preview the files before
+        creating a project with its own Git history.
+      </p>
+      <Command
+        text={
+          "afterborn init ./upstream orders --subdir examples/service --dry-run"
+        }
+        label="Copy the subdirectory preview"
+      />
+      <a href={docs("sources")}>Pick a branch, tag or version range</a>
+    </details>
+    <details name="starting-point">
+      <summary>A project you already maintain</summary>
+      <p>
+        Identify the starter and the tag you used. Compare your current files
+        with that version before you connect the project.
+      </p>
+      <Command
+        text={"afterborn adopt ../starter --base v1.0.0 --dry-run"}
+        label="Copy the adoption preview"
+      />
+      <a href={docs("adopt")}>Find a reliable starting point</a>
+    </details>
+    <details name="starting-point">
+      <summary>Your own template</summary>
+      <p>
+        Ask for a service name, use it in a filename and let the team choose
+        whether to include metrics. Check the template's examples locally.
+      </p>
+      <Command
+        text="afterborn template test ./starter"
+        label="Copy the template test"
+      />
+      <a href={docs("templates")}>Write a template or a recipe</a>
+    </details>
+    <details name="starting-point">
+      <summary>Copier, Cookiecutter or Cruft</summary>
+      <p>
+        Inspect a template for unsupported syntax. Afterborn reads a subset of
+        these formats in Blood. You can also bring an existing project with
+        saved answers.
+      </p>
+      <Command
+        text="afterborn template inspect ./starter --agent"
+        label="Copy the inspection command"
+      />
+      <a href={docs("compatibility")}>Check what carries over</a>
+    </details>
+  </div>
+</section>
+<div class="tinted">
+  <section class="wrap story" id="agents">
+    <div>
+      <h2>What can an agent change?</h2>
+      <p>
+        Start with a preview. Give a coding agent the CLI or connect it to the
+        local MCP server. The server opens with read access. You decide which
+        plan it can apply.
+      </p>
+      <p>
+        A saved plan records the revisions you reviewed. If the checkout
+        changes, ask for a new preview.
+      </p>
+      <a class="line-link" href={docs("agents")}>
+        Review with an agent
+      </a>
+    </div>
+    <div class="machine">
+      <Command
+        text={"afterborn plan --source ci --agent --save ../review.json"}
+        label="Copy the agent preview"
+      />
+      <figure>
+        <figcaption>From the JSON reply</figcaption>
+        <dl>
+          <div>
+            <dt>result.selectedSources</dt>
+            <dd>{JSON.stringify(ci.selectedSources)}</dd>
+          </div>
+          <div>
+            <dt>result.actions[].path</dt>
+            <dd>
+              {ci.paths.map((item) => (
+                <span>{item}</span>
+              ))}
+            </dd>
+          </div>
+          <div>
+            <dt>result.conflicts</dt>
+            <dd>{JSON.stringify(ci.conflicts)}</dd>
+          </div>
+        </dl>
+      </figure>
+      <nav aria-label="Automation">
+        <a href={docs("mcp")}>MCP setup</a>
+        <a href={docs("formats")}>JSON replies</a>
+        <a href={docs("ci")}>CI checks</a>
+      </nav>
+    </div>
+  </section>
+</div>
+<section class="wrap story private" id="private">
+  <div>
+    <h2>Keep using your Git server.</h2>
+    <p>
+      Use a private SSH or HTTPS clone URL. Git reads your SSH config or asks
+      your credential helper for access. Leave tokens out of the URL.
+    </p>
+    <Command
+      text={"afterborn init git@work:team/base.git orders --dry-run"}
+      label="Copy the private Git example"
+    />
+    <p>
+      Here, <code>work</code> is an SSH alias. You can also{" "}
+      <a href={docs("discovery")}>search a host</a> if you need the clone URL.
+    </p>
+    <a class="line-link" href={docs("sources") + "#private-repositories"}>
+      Check your access
+    </a>
+    <a class="line-link" href={docs("trust")}>
+      Know what can run
+    </a>
+  </div>
+  <div class="specimen" aria-hidden="true">
+    <svg viewBox="0 0 500 400" fill="none" stroke="currentColor">
+      <ellipse cx="250" cy="195" rx="202" ry="160" stroke-opacity=".35" />
+      <ellipse
+        cx="250"
+        cy="195"
+        rx="195"
+        ry="153"
+        stroke-opacity=".48"
+        stroke-dasharray="1 5"
+      />
+      <path d="M250 9v66m0 232v75M220 355h60M235 35h30" />
+      <circle cx="250" cy="35" r="10" fill="var(--night)" />
+      <path
+        d="M250 27q1 7 6 8-5 1-6 8-1-7-6-8 5-1 6-8Z"
+        fill="currentColor"
+        stroke="none"
+      />
+      <circle cx="250" cy="355" r="6" fill="var(--night)" />
+    </svg>
+    <Image
+      src={moth}
+      widths={[360, 540, 800, 1060]}
+      sizes="auto, (width < 50rem) min(80vw, 22.9rem), min(36vw, 32.5rem)"
+      format="webp"
+      quality={82}
+      alt=""
+      loading="lazy"
+      decoding="async"
+    />
+  </div>
+</section>
+
+<style>
+  .starters {
+    padding-block: clamp(3.7rem, 7vw, 8rem);
+    border-top: 1px solid var(--edge);
+    display: grid;
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+    gap: clamp(2.5rem, 7.1vw, 8rem);
+  }
+  .opener {
+    max-width: 27rem;
+    padding-top: 1.3rem;
+  }
+  .opener p {
+    font-size: clamp(1.1rem, 1rem + 0.29vw, 1.28rem);
+  }
+  .options {
+    min-width: 0;
+  }
+  details {
+    border-bottom: 1px solid var(--edge);
+  }
+  details:first-child {
+    border-top: 1px solid var(--edge);
+  }
+  summary {
+    list-style: none;
+    cursor: pointer;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    color: var(--ink);
+    font: 470 clamp(1.45rem, 1.23rem + 0.6vw, 1.85rem)/1.2 var(--display);
+    letter-spacing: -0.02em;
+    padding: 1.35rem 0 1.13rem;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  summary::after {
+    content: "";
+    flex: none;
+    width: 0.57rem;
+    height: 0.57rem;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: translateY(-0.28rem) rotate(45deg);
+    margin-right: 0.4rem;
+  }
+  [open] summary {
+    color: var(--amber);
+  }
+  [open] summary::after {
+    transform: translateY(0) rotate(225deg);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    summary:hover {
+      color: var(--amber);
+    }
+  }
+  details p {
+    margin-bottom: 1.2rem;
+    max-width: 32em;
+  }
+  details a {
+    display: inline-block;
+    padding: 1.2rem 0 1.55rem;
+  }
+  .machine {
+    min-width: 0;
+  }
+  .machine :global(.command) {
+    background: var(--night);
+  }
+  .machine figure {
+    margin-top: 1.6rem;
+  }
+  .machine figcaption {
+    font-size: 1rem;
+    color: var(--muted);
+    padding-bottom: 0.5rem;
+  }
+  .machine dl {
+    font: 420 var(--code-size)/1.7 var(--mono);
+    overflow-wrap: anywhere;
+  }
+  .machine dl div {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.4rem 1.8rem;
+    padding: 0.72rem 0;
+    border-top: 1px solid var(--edge);
+  }
+  dd {
+    color: var(--sage);
+  }
+  dd span {
+    display: block;
+  }
+  .machine nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 1.6rem;
+    margin-top: 1.2rem;
+  }
+  .machine a {
+    padding-block: 0.46rem;
+  }
+  .private :global(.command) {
+    margin: 1.55rem 0;
+  }
+  .private :global(.command) + p {
+    font-size: 1.1rem;
+  }
+  .private .line-link {
+    margin: 1.2rem 1.3rem 0 0;
+  }
+  .private > div:first-child {
+    grid-area: 1/2;
+    margin-inline: auto;
+  }
+  .private {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .specimen {
+    display: grid;
+    align-items: center;
+    justify-items: center;
+    position: relative;
+  }
+  .specimen svg,
+  .specimen img {
+    grid-area: 1/1;
+    width: 100%;
+    height: auto;
+    color: var(--amber);
+  }
+  .specimen img {
+    position: relative;
+    width: 88%;
+    translate: 0 3%;
+  }
+  @media (width < 50rem) {
+    .private,
+    .starters {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1.8rem;
+    }
+    .private > div:first-child {
+      grid-area: auto;
+      margin: 0;
+      max-width: 100%;
+    }
+    .opener {
+      padding-top: 0;
+    }
+    .specimen {
+      max-width: 26rem;
+      width: 100%;
+      margin-inline: auto;
+    }
+  }
+  @media (width < 31rem) {
+    .machine dd {
+      width: 100%;
+    }
+  }
+</style>

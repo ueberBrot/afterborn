@@ -1,0 +1,161 @@
+namespace afterborn
+
+priv fn pending_signal(watch: i32) -> bool needs { std.os.Libc } {
+    if std.tasks.scope_cancelled() { return true }
+    let ready = std.os.poll_batch(watch, std.os.POLLIN)
+    (std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
+}
+
+priv fn dial_until(fd: std.os.Fd, watch: i32, until: u64)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.io(.TimedOut, "") }
+        let ready = std.os.poll_batch_fd(fd.borrow(), std.os.POLLOUT)
+        ready.items[1] = std.os.PollFd { fd: watch, events: std.os.POLLIN, revents: 0 }
+        let ms = std.num.min(50, (until - now + 999_999) / 1_000_000)
+        let count = std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(2), ms.to_i32()) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            err => fail std.sys.io_of(err.code, ""),
+        }
+        if ready.items[1].revents != 0 || std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.EINTR, "") }
+        if count > 0 { std.sys.Net.connect_finish(fd)?; return }
+    }
+}
+
+priv layer DiscoveryNet(watch: i32): std.sys.Net needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        if pending_signal(watch) { fail std.sys.io_of(std.os.EINTR, "") }
+        let .Some(span) = timeout else { fail std.sys.io(.TimedOut, "") }
+        let until = std.sys.Clock.now() + span.sec.to_u64() * 1_000_000_000 + span.nsec.to_u64()
+        match std.sys.Net.connect_start(addr)? {
+            .Connected { fd } => move fd,
+            .InProgress { fd } => {
+                errdefer std.sys.Net.close_quiet(move fd)
+                dial_until(fd, watch, until)?
+                move fd
+            },
+        }
+    }
+
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.socket(family, kind)?
+    }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.listen(addr, options)?
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.accept(listener)?
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.accept_nonblocking(listener)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sys.Net.connect_start(addr)?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        std.sys.Net.local_port(fd)?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Net.send(fd, bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Net.try_sendfile_os(fd, file, offset, len)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        std.sys.Net.native_fd(fd)
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.readable(fd)?
+    }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.shutdown_write(fd)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sys.Net.bind(fd, addr)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+    }
+}
+
+priv const RESOLVE: str = "--afterborn-lookup"
+
+priv fn resolver(host: str) -> u8 needs { std.sys.Dns, std.sys.Stdio } {
+    if host.is_empty() || host.len() > 253 { return 1 }
+    let .Ok(records) = try std.sys.Dns.resolve(host) else { return 1 }
+    if records.is_empty() || records.len() > 256 { return 1 }
+    if (try std.sys.Stdio.write_out_no_sigpipe(std.text.join(records, "\n"))).is_ok() { 0 } else { 1 }
+}
+
+priv fn await_addresses(mut child: std.sys.IoChild, watch: i32, until: u64, host: str) -> Vec<str>
+    needs { std.os.Libc, std.sys.Clock } fails { http.FetchError } {
+    let output = std.bytes.Bytes.new()
+    let eof = false
+    loop {
+        if pending_signal(watch) { fail http.FetchError.Cancelled {} }
+        let now = std.sys.Clock.now()
+        if now >= until { fail http.FetchError.Timeout {} }
+        let slice = std.num.min(until-now, 25_000_000)
+        if !eof {
+            let n = child.read_stdout_within(mut output, slice) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                err => fail http.FetchError.Network { err },
+            }
+            if output.len() > 16_384 { fail http.FetchError.NoAddress { host: host.clone() } }
+            if n > 0 { continue }
+            eof = true
+            continue
+        }
+        let result = child.wait_within(slice) catch { err => fail http.FetchError.Network { err } }
+        let .Some(exit) = result else { continue }
+        if !(exit is .Code { code: 0 }) || output.len() == 0 { fail http.FetchError.NoAddress { host: host.clone() } }
+        let response = std.text.from_utf8(std.bytes.Bytes.into_vec(move output)) catch { _ => fail http.FetchError.NoAddress { host: host.clone() } }
+        return response.split("\n")
+    }
+}
+
+priv fn resolve_host(host: str, watch: i32) -> Vec<str>
+    needs { std.sys.Process, std.os.Libc, std.sys.Clock } fails { http.FetchError, std.sys.IoError } {
+    if http.parse_ip(host).is_some() { return [host.clone()] }
+    if pending_signal(watch) { fail http.FetchError.Cancelled {} }
+    let until = std.sys.Clock.now() + 8_000_000_000
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = [RESOLVE]
+    cmd.env = .Some(["AFTERBORN_LOOKUP=$host"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    defer child.abort()
+    await_addresses(mut child, watch, until, host)?
+}
+
+priv layer DiscoveryLookup(watch: i32): http.HostLookup needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        resolve_host(host, watch) catch {
+            std.sys.IoError { .. } => fail http.FetchError.NoAddress { host: host.clone() },
+            _ => ?,
+        }
+    }
+}

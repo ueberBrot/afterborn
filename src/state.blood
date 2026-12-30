@@ -1,0 +1,218 @@
+namespace afterborn
+
+@derive(std.Json, Eq)
+pub struct Source {
+    id: str,
+    repo: str,
+    kind: str = "git",
+    subdir: str = ".",
+    dest: str = ".",
+    renderer: str = "plain",
+    selector: str = "",
+    version: str = "",
+    @std.Json(omit_empty) depends_on: Vec<str> = [],
+    @std.Json(omit_empty) skip: Vec<str> = [],
+    @std.Json(omit_empty) bindings: Vec<Binding> = [],
+    @std.Json(omit_empty) recipe: str = "",
+    @std.Json(omit_empty) answers: Vec<Answer> = [],
+}
+
+@derive(std.Json, Eq)
+pub struct Pin {
+    source: Source,
+    revision: str,
+    label: str,
+    @std.Json(omit_empty) answers: Vec<Answer> = [],
+    @std.Json(omit_empty) tasks: Vec<TemplateTask> = [],
+    @std.Json(omit_empty) template_version: str = "",
+    @std.Json(omit_empty) migrations: Vec<Migration> = [],
+    @std.Json(omit_empty) recipe_blob: str = "",
+    @std.Json(omit_empty) rules: Vec<RuleReport> = [],
+}
+
+@derive(std.Json, Eq)
+pub struct Record {
+    path: str,
+    origin: str,
+    owner: str,
+    mode: str,
+    blob: str,
+    strategy: str = "three-way",
+    @std.Json(omit_empty) rules: Vec<u64> = [],
+    @std.Json(omit_empty) parts: Vec<Contribution> = [],
+    @std.Json(omit_empty) introduced: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Lock {
+    format: u64 = 1,
+    engine: u64 = 1,
+    manifest: str,
+    pristine_tree: str,
+    sources: Vec<Pin>,
+    files: Vec<Record>,
+    @std.Json(omit_empty) owners: Vec<Ownership> = [],
+    @std.Json(omit_empty) seeded: Vec<str> = [],
+}
+
+pub fn Source.output_path(source: Source, path: str) -> str {
+    if source.dest == "." { path.clone() } else { "${source.dest}/$path" }
+}
+
+pub fn Lock.encode(lock: Lock) -> str { "${std.json.encode_pretty(lock)}\n" }
+
+pub fn invalid_config() -> Fault { problem(2, "INVALID_CONFIG", "Invalid afterborn.toml. Check the format, source IDs, locators and selection rules.") }
+
+pub fn invalid_lock() -> Fault { problem(5, "INVALID_LOCK", "The accepted lock is invalid or incompatible. Restore it from trusted project history.") }
+
+pub fn allow_keys(value: toml.Value, keys: str) fails { Fault } {
+    let .Table { entries } = value else { fail invalid_config() }
+    let allowed = keys.split(" ")
+    for pair in entries {
+        if !allowed.contains(pair.key) { fail problem(2, "UNKNOWN_KEY", "Unknown manifest or template property ${quote(pair.key)}.") }
+    }
+}
+
+pub fn field(value: toml.Value, key: str, fallback: str) -> str fails { Fault } {
+    if value.get(key).is_none() { return fallback.clone() }
+    let .Some(text) = value.get_str(key) else { fail invalid_config() }
+    if text.is_empty() { fail invalid_config() }
+    text
+}
+
+pub fn Source.validate(s: Source) fails { Fault } {
+    if !good_id(s.id) || s.repo.is_empty() || s.repo.starts_with("-") ||
+        s.repo.contains("\0") || s.repo.contains("\n") || s.repo.contains("\r") ||
+        !s.version.is_empty() && !s.selector.is_empty() { fail invalid_config() }
+    if s.kind != "git" && s.kind != "directory" { fail invalid_config() }
+    let protocol = transport(s.repo)?
+    if s.repo.starts_with("/") || !protocol.is_empty() && s.kind != "git" { fail invalid_config() }
+    if s.kind == "directory" && (!s.version.is_empty() || !s.selector.is_empty()) { fail usage("A directory snapshot cannot select a Git revision.") }
+    if s.subdir != "." { relative_path(s.subdir)? }
+    if s.dest != "." { managed_path(s.dest)? }
+    if !"auto plain native recipe copier cookiecutter".split(" ").contains(s.renderer) {
+        fail problem(2, "RENDERER_UNAVAILABLE", "Use --renderer plain for a literal tree, native for an Afterborn template or recipe for a project-owned recipe. Run afterborn guide compatibility for import formats.")
+    }
+    if !s.skip.is_empty() && !imported_renderer(s.renderer) || s.skip.len() > 257 { fail invalid_config() }
+    for path in s.skip { managed_path(path)? }
+    if imported_renderer(s.renderer) && !s.version.is_empty() { fail usage("Use --ref for imported templates. Afterborn does not infer Python release ordering.") }
+    if (s.renderer == "recipe") != !s.recipe.is_empty() { fail usage("A recipe renderer requires one --recipe FILE.") }
+    if !s.recipe.is_empty() { managed_path(s.recipe)? }
+    s.validate_dependencies()?
+    for answer in s.answers { if !good_id(answer.key) || !portable_input(answer.value) { fail invalid_config() } }
+    if s.selector.starts_with("-") || s.selector.contains("\0") ||
+        s.selector.contains("..") || s.selector.contains(" ") || s.selector.contains("{") {
+        fail problem(2, "INVALID_REF", "Supply an exact branch, tag or full commit ID.")
+    }
+}
+
+pub struct Manifest { sources: Vec<Source>, owners: Vec<Ownership> }
+
+pub fn parse_manifest(text: str) -> Vec<Source> fails { Fault } { manifest(text)?.sources.clone() }
+
+pub fn manifest(text: str) -> Manifest fails { Fault } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, .. } => fail problem(2, "INVALID_CONFIG", "Invalid TOML at afterborn.toml:$line:$col. Check the key and value syntax."),
+    }
+    allow_keys(doc, "format project sources owners")?
+    if doc.get_int("format") != .Some(1) { fail invalid_config() }
+    if doc.get("project") is .Some(project) { allow_keys(project, "name")? }
+    let .Some(entries) = doc.get_array("sources") else { fail invalid_config() }
+    if entries.len() > 100 { fail invalid_config() }
+    let sources: Vec<Source> = []
+    for row in entries {
+        allow_keys(row, "id repo kind subdir dest renderer ref version recipe answers depends_on bindings skip")?
+        let s = Source {
+            id: field(row, "id", "")?, kind: field(row, "kind", "git")?, repo: field(row, "repo", "")?,
+            subdir: field(row, "subdir", ".")?, dest: field(row, "dest", ".")?,
+            renderer: field(row, "renderer", "plain")?, selector: field(row, "ref", "")?,
+            version: field(row, "version", "")?, recipe: field(row, "recipe", "")?,
+            skip: string_list(row, "skip")?, depends_on: string_list(row, "depends_on")?, bindings: bindings(row)?,
+            answers: if row.get("answers") is .Some(data) { answer_map(as_value(data)?)? } else { [] },
+        }
+        s.validate()?
+        if s.renderer == "auto" { fail invalid_config() }
+        sources.push(move s)
+    }
+    Manifest { sources: order_sources(sources)?, owners: owner_rules(doc, sources)? }
+}
+
+pub fn Source.toml_block(s: Source) -> str {
+    let text = "\n[[sources]]\nid = ${quote(s.id)}\nrepo = ${quote(s.repo)}\n"
+    if s.kind != "git" { text.push("kind = ${quote(s.kind)}\n") }
+    text.push("subdir = ${quote(s.subdir)}\ndest = ${quote(s.dest)}\nrenderer = ${quote(s.renderer)}\n")
+    if !s.selector.is_empty() { text.push("ref = ${quote(s.selector)}\n") }
+    if !s.version.is_empty() { text.push("version = ${quote(s.version)}\n") }
+    if !s.recipe.is_empty() { text.push("recipe = ${quote(s.recipe)}\n") }
+    if !s.skip.is_empty() { text.push("skip = ${std.json.encode(s.skip)}\n") }
+    if !s.depends_on.is_empty() { text.push("depends_on = ${std.json.encode(s.depends_on)}\n") }
+    if !s.bindings.is_empty() {
+        text.push("\n[sources.bindings]\n")
+        for b in s.bindings { text.push("${b.key} = \"${b.source}.${b.answer}\"\n") }
+    }
+    text
+}
+
+pub fn parse_lock(text: str, pending: bool = false) -> Lock fails { Fault } {
+    let lock = std.json.decode<Lock>(text) catch { _ => fail invalid_lock() }
+    if lock.format != 1 || lock.engine != 1 || lock.sources.len() > 100 ||
+        !git_oid(lock.manifest) || !git_oid(lock.pristine_tree) || lock.encode() != text { fail invalid_lock() }
+    let ids: Set<str> = Set.new()
+    for pin in lock.sources {
+        pin.source.validate()?
+        let keys: Set<str> = Set.new()
+        for answer in pin.answers {
+            if !good_id(answer.key) || !keys.insert(answer.key.clone()) || !portable_input(answer.value) { fail invalid_lock() }
+        }
+        if pin.source.renderer == "auto" || (!pin.recipe_blob.is_empty() && !git_oid(pin.recipe_blob)) { fail invalid_lock() }
+        if !git_oid(pin.revision) || !ids.insert(pin.source.id.clone()) { fail invalid_lock() }
+    }
+    verify_task_inventory(lock, pending)?
+    let inputs = [pin.source.clone() for pin in lock.sources]
+    if order_sources(inputs)? != inputs { fail invalid_lock() }
+    check_owners(lock.owners, inputs)?
+    for path in lock.seeded { managed_path(path)? }
+    for entry in lock.files {
+        managed_path(entry.path)?
+        for part in entry.parts {
+            if !ids.contains(part.owner) || !git_oid(part.blob) { fail invalid_lock() }
+        }
+        if !ids.contains(entry.owner) || !git_oid(entry.blob) ||
+            (entry.mode != "100644" && entry.mode != "100755" && entry.mode != "120000") { fail invalid_lock() }
+    }
+    lock
+}
+
+pub fn check_control_size(length: u64) fails { Fault } {
+    if length > 16_777_216 { fail problem(5, "LOCK_LIMIT", "The inventory exceeds 16 MiB. Select a smaller subtree.") }
+}
+
+pub fn Lock.checked_text(lock: Lock, pending: bool = false) -> str fails { Fault } {
+    let text = lock.encode()
+    check_control_size(text.len())?
+    let _ = parse_lock(text, pending)?
+    text
+}
+
+pub fn control_text(path: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.text.replace(read_text(path)?, "\r\n", "\n")
+}
+
+pub fn manifest_id(store: str, declared: Manifest) -> str needs { std.sys.Host } fails { Fault } {
+    let payload = std.json.encode(declared.sources)
+    if !declared.owners.is_empty() { payload.push("\0${std.json.encode(declared.owners)}") }
+    blob_id(store, payload)?
+}
+
+test "a manifest round trip preserves the chosen ref and exact whitespace" {
+    let s = Source { id: "app", repo: "../starter path", selector: "refs/heads/main", subdir: "x\ty" }
+    assert parse_manifest("format = 1\n${s.toml_block()}")? == [s.clone()]
+    assert (try parse_manifest("format = 1\n${s.toml_block()}${s.toml_block()}")).is_err()
+    assert (try parse_manifest("format = 1\n${s.toml_block()}unknown = 2\n")).is_err()
+}
+
+test "a generated control file fits the reader's size limit" {
+    check_control_size(16_777_216)?
+    assert (try check_control_size(16_777_217)).is_err()
+}

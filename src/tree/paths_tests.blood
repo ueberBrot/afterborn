@@ -1,0 +1,27 @@
+namespace afterborn
+
+test "managed paths cannot alias controls or escape" {
+    for path in ["../x", ".git/config", ".GiT", "x/.git", "x/./z", "git~1", "x//y", "/x", "afterborn.toml/x", "AFTERBORN.LOCK", ".afterborn/a", "x\\z", "C:/a", ""] {
+        assert (try managed_path(path)).is_err()
+    }
+    for path in ["file", "x/-option", "one/two three", "one/é", "one/tab\there"] { managed_path(path)? }
+    validate_link("a/b", std.bytes.of_str("../c"))?
+    assert (try validate_link("a/b", std.bytes.of_str("../../outside"))).is_err()
+}
+
+test "path boundaries and relative links respect the actual parent depth" {
+    verify.property(seed: 811, trials: 500) { mut t =>
+        let depth = t.pick(14)
+        let prefix = std.text.repeat("dir/", depth)
+        let leaf = "-file-${t.draw<u64>()}\tname"
+        let path = "$prefix$leaf"
+        let climb = std.text.repeat("../", depth)
+        let invalid = [".", "..", "", ".Git", "git~1", "dir.", "dir ", "a:b", "a\\b", "a\0b"][t.pick(10)]
+        let reserved = [".afterborn", "AFTERBORN.TOML", "Afterborn.lock"][t.pick(3)]
+        (try managed_path(path)).is_ok() &&
+            (try managed_path("$prefix$invalid/$leaf")).is_err() &&
+            (try managed_path("$reserved/$path")).is_err() &&
+            (try validate_link(path, std.bytes.of_str("${climb}target"))).is_ok() &&
+            (try validate_link(path, std.bytes.of_str("${climb}../target"))).is_err()
+    }
+}

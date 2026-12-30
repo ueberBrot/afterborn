@@ -1,0 +1,38 @@
+namespace afterborn
+
+pub shareable extern service Publish {
+    @target(os: "macos")
+    fn exclusive_mac(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+    @target(os: "linux")
+    fn exclusive_linux(fd: i32, @ptr from: [u8], other: i32, @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    fn remove_empty(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir";
+}
+
+pub fn destination_changed() -> Fault {
+    problem(5, "DESTINATION_CHANGED", "The destination changed during setup or atomic publication is unavailable. Inspect the destination before retrying.")
+}
+
+pub fn publish_new(stage: str, dest: str) needs { Publish } fails { Fault } {
+    if stage.contains("\0") || dest.contains("\0") { fail unsafe_path() }
+    let from = "$stage\0"
+    let to = "$dest\0"
+    if std.os.target() is .Linux {
+        let _ = Publish.exclusive_linux(-100, from, -100, to, 1) catch { _ => fail destination_changed() }
+        return
+    }
+    let _ = Publish.exclusive_mac(from, to, 4) catch { _ => fail destination_changed() }
+}
+
+pub fn identity(stat: std.sys.Stat) -> str { "${stat.dev}:${stat.inode}:${stat.inode_hi}" }
+
+pub fn publish_empty(stage: str, dest: str, original: str, mut staged: bool)
+    needs { Publish, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let ours = identity(std.sys.Fs.lstat(stage)?)
+    std.sys.Fs.exchange(stage, dest)?
+    staged = false
+    if original.starts_with("${identity(std.sys.Fs.lstat(stage)?)}:") && (try Publish.remove_empty("$stage\0")).is_ok() { return }
+    if identity(std.sys.Fs.lstat(dest)?) == ours {
+        std.sys.Fs.exchange(stage, dest)?
+    }
+    fail problem(5, "PUBLISH_RACE", "The destination changed during publication. Inspect both the destination and preserved directory ${quote(stage)}.")
+}

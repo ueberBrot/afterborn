@@ -1,0 +1,18 @@
+format = 1
+
+[[sources]]
+id = "app"
+repo = "../upstream"
+subdir = "examples/service"
+dest = "."
+renderer = "recipe"
+version = "^3.0.0"
+recipe = "recipes/service.toml"
+
+[[sources]]
+id = "ci"
+repo = "../pipeline"
+subdir = "."
+dest = "."
+renderer = "plain"
+ref = "refs/heads/main"

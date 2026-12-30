@@ -1,0 +1,129 @@
+namespace afterborn
+
+@derive(std.Json, Eq)
+pub struct Answer { key: str, value: std.json.Value }
+
+pub fn input_error(message: str) -> Fault { problem(2, "INVALID_ANSWER", message) }
+
+pub fn invalid_template() -> Fault {
+    problem(2, "INVALID_TEMPLATE", "Invalid template or recipe. Check format, questions, types and rules.")
+}
+
+pub fn as_value(value: toml.Value) -> std.json.Value fails { Fault } {
+    std.json.Value.parse(toml.encode_json(value, false)) catch { _ => fail invalid_template() }
+}
+
+pub fn answer_map(value: std.json.Value) -> Vec<Answer> fails { Fault } {
+    let .Object { keys, values } = value else { fail input_error("Pass a JSON object or TOML table of answers.") }
+    let result: Vec<Answer> = []
+    let known: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if !known.insert(keys[i].clone()) { fail input_error("Duplicate answer key.") }
+        result.push(Answer { key: keys[i].clone(), value: values[i].clone() })
+    }
+    result
+}
+
+test "typed JSON answers remain typed through TOML and lock serialization" {
+    let doc = toml.parse("a=1\nb=[true,false]\n[c]\nx='ok'")?
+    let values = answer_map(as_value(doc)?)?
+    assert values.len() == 3
+    assert values[0].value.as_i64() == .Some(1)
+    assert std.json.decode<Vec<Answer>>(std.json.encode(values))? == values
+}
+
+
+pub struct Overrides {
+    data: Vec<Answer> = [],
+    file: Vec<Answer> = [],
+    ask: bool = false,
+    interactive: bool = false,
+}
+
+pub fn lookup_answer(values: Vec<Answer>, key: str) -> Option<std.json.Value> {
+    for pair in values { if pair.key == key { return .Some(pair.value.clone()) } }
+    .None
+}
+
+pub fn parse_data(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Str { value: text.clone() }
+}
+
+pub fn overrides(q: Request, ids: Vec<str>) -> Overrides needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let inputs = Overrides { ask: q.has("--ask"),
+        interactive: !q.batch() && !q.has("--defaults") && !q.has("--yes") && std.sys.Stdio.is_tty(0) }
+    if inputs.ask && !inputs.interactive { fail usage("--ask requires an interactive terminal.") }
+    for raw in q.all("--data") {
+        let parts = std.text.splitn(raw, "=", 2)
+        if parts.len() != 2 { fail usage("Supply --data key=value or --data source.key=value.") }
+        inputs.data.push(Answer { key: parts[0].clone(), value: parse_data(parts[1]) })
+    }
+    if q.has("--data-file") {
+        let name = q.value("--data-file")
+        let text = read_text(name)?
+        if text.len() > 1_048_576 { fail input_error("Data file exceeds 1 MiB.") }
+        let value = if name.ends_with(".toml") {
+            let doc = toml.parse(text) catch { _ => fail input_error("Invalid TOML answer file.") }
+            as_value(doc)?
+        } else { std.json.Value.parse(text) catch { _ => fail input_error("Invalid JSON answer file.") } }
+        inputs.file = answer_map(value)?
+    }
+    validate_answer_keys(inputs.data, ids)?
+    validate_answer_keys(inputs.file, ids)?
+    inputs
+}
+
+priv fn validate_answer_keys(values: Vec<Answer>, ids: Vec<str>) fails { Fault } {
+    let seen: Set<str> = Set.new()
+    for answer in values {
+        let parts = answer.key.split(".")
+        let qualified = parts.len() == 2
+        if ids.is_empty() || parts.len() > 2 || ids.len() > 1 && !qualified || qualified && !ids.contains(parts[0]) {
+            fail input_error("Use a selected source ID followed by a dot and the question name.")
+        }
+        let key = parts[parts.len()-1].clone()
+        let full = if qualified { answer.key.clone() } else { "${ids[0]}.$key" }
+        if !good_id(key) || !seen.insert(move full) { fail input_error("Invalid or duplicate answer key.") }
+    }
+}
+
+pub fn scoped_answers(data: Vec<Answer>, id: str) -> Vec<Answer> {
+    let values: Vec<Answer> = []
+    for item in data {
+        if item.key.starts_with("$id.") {
+            values.push(Answer { key: item.key[id.len()+1..item.key.len()].clone(), value: item.value.clone() })
+        } else if !item.key.contains(".") { values.push(item.clone()) }
+    }
+    values
+}
+
+pub fn portable_input(value: std.json.Value, depth: u64 = 0) -> bool {
+    if depth > 32 { return false }
+    match value {
+        .List { items } => {
+            if items.len() > 256 { return false }
+            for i in 0..items.len() { if !portable_input(items[i], depth + 1) { return false } }
+        }
+        .Object { keys, values } => {
+            if keys.len() > 256 { return false }
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) || !portable_input(values[i], depth + 1) { return false }
+            }
+        }
+        .Number { .. } => {
+            let .Some(n) = value.as_f64() else { return false }
+            return n >= -9007199254740991.0 && n <= 9007199254740991.0
+        }
+        _ => {}
+    }
+    true
+}
+
+test "stored answers are bounded within their JSON envelopes" {
+    assert portable_input(std.json.Value.parse("[9007199254740991]")?)
+    assert !portable_input(std.json.Value.parse("{\"n\":-9007199254740992}")?)
+    let text = "true"
+    for _ in 0..34 { text = "[$text]" }
+    assert !portable_input(std.json.Value.parse(text)?)
+}

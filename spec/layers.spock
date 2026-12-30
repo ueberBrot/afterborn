@@ -1,0 +1,106 @@
+const LAST_WRITER_WINS: Bool;
+const DROP_CUSTOM: Bool;
+
+struct Layers {
+    port: Nat,
+    node: Nat,
+    app: Bool,
+    ci: Bool,
+    local: Bool,
+    overlap: Bool,
+}
+
+impl Layers {
+    action init() -> Layers {
+        Layers { port: 80, node: 0, app: true, ci: false, local: true, overlap: false, }
+    }
+
+    action share(self) -> Layers {
+        require !self.ci;
+        Self {
+            ..self,
+            ci: true,
+            node: 24,
+            overlap: LAST_WRITER_WINS,
+        }
+    }
+
+    action select_ci(self) -> Layers {
+        require self.ci && self.node == 24;
+        Self {
+            ..self,
+            node: 26,
+            local: !DROP_CUSTOM,
+        }
+    }
+
+    action select_app(self) -> Layers {
+        require self.app && self.port == 80;
+        Self {
+            ..self,
+            port: 90,
+        }
+    }
+
+    action detach(self) -> Layers {
+        require self.app && self.ci && self.port == 90;
+        Self {
+            ..self,
+            app: false,
+        }
+    }
+
+    action update_remaining(self) -> Layers {
+        require !self.app && self.node == 26;
+        Self {
+            ..self,
+            node: 28,
+        }
+    }
+
+    action preview(self) -> Layers {
+        self
+    }
+
+    action next(self) -> Layers {
+        any {
+            self.preview(),
+            self.share(),
+            self.select_ci(),
+            self.select_app(),
+            self.detach(),
+            self.update_remaining(),
+        }
+    }
+
+    fn disjoint_owners(self) -> Bool {
+        !self.overlap && (self.app || self.ci)
+    }
+
+    fn unowned_values_survive(self) -> Bool {
+        self.local && (!self.app ==> self.port == 90)
+    }
+}
+
+model layers {
+    const LAST_WRITER_WINS = false;
+    const DROP_CUSTOM = false;
+    init = Layers::init;
+    next = Layers::next;
+    invariants = [
+        Layers::disjoint_owners,
+        Layers::unowned_values_survive,
+    ];
+}
+
+model overlap {
+    ..layers;
+    const LAST_WRITER_WINS = true;
+    expect = invariant(Layers::disjoint_owners);
+}
+
+model clobber {
+    ..layers;
+    const DROP_CUSTOM = true;
+    expect = invariant(Layers::unowned_values_survive);
+}

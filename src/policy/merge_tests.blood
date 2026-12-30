@@ -1,0 +1,67 @@
+namespace afterborn
+
+priv fn merge_document(format: str, port: u64, note: u64, eol: str) -> str {
+    if format == "json" { return "{ \"user\": \"$note\",$eol \"port\" : $port }$eol" }
+    let sep = if format == "toml" { " = " } else { ": " }
+    "user$sep\"$note\"${eol}port$sep$port  # local$eol"
+}
+
+test "three way key decisions preserve syntax and user values in each format" {
+    verify.property(seed: 2161, trials: 144) { mut t =>
+        let base = t.pick(5)
+        let mine = t.pick(5)
+        let next = t.pick(5)
+        let note = t.draw<u64>()
+        let eol = if t.bool() { "\r\n" } else { "\n" }
+        let format = ["json", "toml", "yaml"][t.pick(3)]
+        let rule = Ownership { path: "config.$format", source: "app", strategy: "deep-merge", keys: ["port"] }
+        let old = merge_document(format, base, 0, "\n")
+        let local = merge_document(format, mine, note, eol)
+        let incoming = merge_document(format, next, 1, "\n")
+        let target = merge_document(format, next, note, eol)
+        let auto = try merge_keys(.Some(old.clone()), local, .Some(incoming.clone()), [rule.clone()], "")
+        if mine != base && next != base && mine != next {
+            let kept = merge_keys(.Some(old.clone()), local, .Some(incoming.clone()), [rule.clone()], "local") ?? ""
+            let taken = merge_keys(.Some(old.clone()), local, .Some(incoming.clone()), [rule.clone()], "upstream") ?? ""
+            return auto.is_err() && kept == local && taken == target
+        }
+        let .Ok(result) = auto else { return false }
+        let expected = if next == base { local.clone() } else { target.clone() }
+        result == expected &&
+            (merge_keys(.Some(incoming.clone()), result, .Some(incoming.clone()), [rule], "") ?? "") == result
+    }
+}
+
+test "independent managed blocks commute and keep the original line endings" {
+    verify.property(seed: 2162, trials: 128) { mut t =>
+        let app = Ownership { path: "env", source: "app", strategy: "managed-block", start: "# a", end: "# /a" }
+        let ci = Ownership { path: "env", source: "ci", strategy: "managed-block", start: "# b", end: "# /b" }
+        let old = "# a\n1\n# /a\n# b\n1\n# /b\n"
+        let note = "local ${t.draw<u64>()}"
+        let next = "# a\nx${t.draw<u64>()}\n# /a\n# b\ny${t.draw<u64>()}\n# /b\n"
+        let eol = if t.bool() { "\r\n" } else { "\n" }
+        let local = std.text.replace("$note\n$old$note", "\n", eol)
+        let expected = std.text.replace("$note\n$next$note", "\n", eol)
+        let forward = merge_blocks(old, local, next, [app.clone(), ci.clone()], "") ?? ""
+        let reverse = merge_blocks(old, local, next, [ci, app], "") ?? ""
+        forward == expected && reverse == expected
+    }
+}
+
+test "append ownership removes only unique introduced lines and replay is idempotent" {
+    verify.property(seed: 2163, trials: 160) { mut t =>
+        let user = "user-${t.draw<u64>()}"
+        let item = "item-${t.draw<u64>()}"
+        let eol = if t.bool() { "\r\n" } else { "\n" }
+        let before = "$user$eol"
+        let incoming = "$user\n$item\n$item\n"
+        let .Ok(added) = try append_entries("", before, incoming, []) else { return false }
+        let .Ok(again) = try append_entries(incoming, added.text, incoming, added.introduced) else { return false }
+        let manual_copy = t.bool()
+        let local = if manual_copy { "${added.text}$item$eol" } else { added.text.clone() }
+        let .Ok(gone) = try append_entries(incoming, local, "", again.introduced) else { return false }
+        let expected = if manual_copy { local.clone() } else { before.clone() }
+        added.text == "$before$item$eol" && added.text == again.text &&
+            added.introduced == again.introduced && gone.text == expected && gone.introduced.is_empty()
+    }
+}

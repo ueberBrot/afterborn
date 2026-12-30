@@ -1,0 +1,148 @@
+namespace afterborn
+
+@derive(Eq, std.Json)
+pub struct Stage {
+    path: str,
+    side: str,
+    mode: str,
+    blob: str,
+}
+
+pub fn parse_stages(text: str) -> Vec<Stage> fails { Fault } {
+    let entries: Vec<Stage> = []
+    for row in text.split("\0") {
+        if row.is_empty() { continue }
+        let tab = row.find("\t") catch { _ => fail git_failed() }
+        let meta = row[0..tab].clone().split(" ")
+        let name = row[tab+1..row.len()].clone()
+        managed_path(name)?
+        if meta.len() != 3 || !git_oid(meta[1]) { fail git_failed() }
+        let side = match meta[2] {
+            "1" => "base", "2" => "local", "3" => "upstream",
+            _ => fail git_failed(),
+        }
+        entries.push(Stage { path: move name, mode: meta[0].clone(), blob: meta[1].clone(), side: move side })
+    }
+    entries.sort_by() { left, right =>
+        if left.path == right.path { left.side.cmp(right.side) } else { left.path.cmp(right.path) }
+    }
+    entries
+}
+
+pub fn conflict_paths(stages: Vec<Stage>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for stage in stages {
+        if paths.is_empty() || paths[paths.len()-1] != stage.path { paths.push(stage.path.clone()) }
+    }
+    paths
+}
+
+pub fn unaffected(repo: str, tree: str, allowed: Vec<str>) -> str needs { std.sys.Host } fails { Fault } {
+    digest_entries(git(repo, ["ls-tree", "-rz", tree.clone()])?, allowed, false)?
+}
+
+pub fn digest_entries(data: str, allowed: Vec<str>, index: bool, format: u64 = 2) -> str fails { Fault } {
+    let paths: Set<str> = Set.new()
+    for name in allowed { let _ = paths.insert(name.clone()) }
+    let digest = std.crypto.Sha256.new()
+    for row in data.split("\0") {
+        if row.is_empty() { continue }
+        let tab = row.find("\t") catch { _ => fail git_failed() }
+        if !paths.contains(row[tab+1..row.len()].clone()) {
+            let fields = row[0..tab].clone().split(" ")
+            if fields.len() != 3 || index && fields[2] != "0" { fail recover_needed() }
+            let blob = if index { fields[1].clone() } else { fields[2].clone() }
+            if !git_oid(blob) { fail git_failed() }
+            if format == 0 {
+                if index {
+                    let object = if fields[0] == "160000" { "commit" } else { "blob" }
+                    digest.update("${fields[0]} $object $blob")
+                } else { digest.update(row[0..tab].clone()) }
+            }
+            else { digest.update("${fields[0]} $blob") }
+            digest.update(row[tab..row.len()].clone())
+            digest.update("\0")
+        }
+    }
+    std.enc.hex_str(digest.finish())
+}
+
+pub fn merge_reasons(data: str, stages: Vec<Stage>) -> Map<str, str> fails { Fault } {
+    let fields = data.split("\0")
+    let reasons: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < fields.len() && !fields[i].is_empty() {
+        let n = std.num.parse_u64(fields[i]) catch { _ => fail git_failed() }
+        if n > fields.len() || i+n+2 >= fields.len() { fail git_failed() }
+        let kind = fields[i+n+1].clone()
+        if kind.starts_with("CONFLICT") {
+            for j in i+1..i+n+1 {
+                let path = fields[j].clone()
+                if kind == "CONFLICT (binary)" { reasons.insert(path.clone(), "binary") }
+                else if kind != "CONFLICT (contents)" { reasons.insert(path.clone(), kind.clone()) }
+            }
+        }
+        i += n+3
+    }
+    let sides: Map<str, u64> = Map.new()
+    for stage in stages {
+        let bit: u64 = if stage.side == "base" { 1 } else if stage.side == "local" { 2 } else { 4 }
+        sides.insert(stage.path.clone(), (sides.lookup(stage.path) ?? 0) | bit)
+    }
+    let staged: Map<str, str> = Map.new()
+    for (path, bits) in sides.entries() {
+        let reason = match bits {
+            3 => "deleted_upstream",
+            5 => "deleted_locally",
+            6 => "added_on_both_sides",
+            _ => reasons.lookup(path) ?? "overlapping_edits",
+        }
+        staged.insert(path.clone(), move reason)
+    }
+    staged
+}
+
+test "review hashes ignore only conflict entries across tree and index formats" {
+    verify.property(seed: 2164, trials: 192) { mut t =>
+        let length: u64 = if t.bool() { 40 } else { 64 }
+        let name = "conflict-${t.draw<u64>()}\tfile"
+        let sibling = "$name\nretained"
+        let id = std.text.repeat("a", length)
+        let other = std.text.repeat("b", length)
+        let tree = "100644 blob $id\t$name\0100644 blob $id\t$sibling\0"
+        let stage = "100755 $other 2\t$name\0"
+        let index = "${stage}100644 $id 0\t$sibling\0"
+        let allowed: Vec<str> = [name.clone()]
+        let digest = digest_entries(tree, allowed, false) ?? ""
+        if digest.is_empty() || (digest_entries(index, allowed, true) ?? "") != digest { return false }
+        if (try digest_entries(index, [], true)).is_ok() { return false }
+        for edited in ["100755 $id 0\t$sibling\0", "100644 $other 0\t$sibling\0", "100644 $id 0\t${sibling}-renamed\0", ""] {
+            let .Ok(changed) = try digest_entries(edited, allowed, true) else { return false }
+            if changed == digest { return false }
+        }
+        let legacy = digest_entries(tree, allowed, false, 0) ?? ""
+        !legacy.is_empty() && (digest_entries(index, allowed, true, 0) ?? "") == legacy
+    }
+}
+
+test "Git stage order never changes the unique conflict set or the side labels" {
+    verify.property(seed: 2165, trials: 128) { mut t =>
+        let length: u64 = if t.bool() { 40 } else { 64 }
+        let id = std.text.repeat("b", length)
+        let ours = std.text.repeat("a", length)
+        let theirs = std.text.repeat("c", length)
+        let file = "a-${t.draw<u64>()}\tline\nname"
+        let another = "z-${t.draw<u64>()}"
+        let base = "100644 $id 1\t$file\0"
+        let local = "100644 $ours 2\t$file\0"
+        let upstream = "100755 $theirs 3\t$file\0"
+        let extra = "100644 $id 2\t$another\0"
+        let first = parse_stages("$base$local$upstream$extra") ?? []
+        let second = parse_stages("$extra$upstream$base$local") ?? []
+        first.len() == 4 && first == second && conflict_paths(first) == [file, another] &&
+            first[0].side == "base" && first[0].blob == id &&
+            first[1].side == "local" && first[1].blob == ours &&
+            first[2].side == "upstream" && first[2].blob == theirs && first[2].mode == "100755" &&
+            first[3].side == "local" && first[3].blob == id
+    }
+}

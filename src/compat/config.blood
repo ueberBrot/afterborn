@@ -1,0 +1,253 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct Compatibility {
+    native: bool = true,
+    requirements: Vec<str> = [],
+    root: str = ".",
+    suffix: str = ".jinja",
+}
+
+pub struct Imported {
+    cookie: bool,
+    choice_requirement: str = "",
+    report: Compatibility = Compatibility {},
+    questions: Vec<Question> = [],
+    literal: Vec<str> = [],
+    files: Vec<Blob> = [],
+    rendered: Set<str> = Set.new(),
+}
+
+pub fn imported_renderer(name: str) -> bool { name == "copier" || name == "cookiecutter" }
+
+pub fn unsupported_template(feature: str) -> Fault {
+    problem(5, "UNSUPPORTED_TEMPLATE", feature)
+}
+
+pub fn Imported.unsupported(mut doc: Imported, feature: str) {
+    doc.report.native = false
+    if doc.report.requirements.len() < 32 && !doc.report.requirements.contains(feature) {
+        doc.report.requirements.push(feature.clone())
+    }
+}
+
+priv fn yaml_context(doc: yaml.Doc, node: yaml.NodeId) -> std.json.Value fails { Fault } {
+    if doc.kind(node) == .Scalar {
+        if doc.is_null(node) { return .Null }
+        if doc.as_bool(node) is .Some(value) { return .Bool { value } }
+        let .Some(value) = doc.as_str(node) else { fail invalid_template() }
+        if doc.scalar_style(node) == .Plain {
+            if yaml_integer_literal(value) {
+                if doc.as_i64(node) is .Some(number) {
+                    let answer = std.json.Value.from_i64(number)
+                    if value == "$number" && portable_input(answer) { return answer }
+                }
+                fail unsupported_template("Use a safe decimal integer or quote the YAML value to keep it as text.")
+            }
+            if doc.as_f64(node).is_some() || "yes no on off".split(" ").contains(std.text.ascii_lower_str(value)) {
+                fail unsupported_template("Quote the YAML value to keep it as text or use true or false for a Boolean.")
+            }
+        }
+        return .Str { value: value.clone() }
+    }
+    if doc.kind(node) == .Seq {
+        if doc.child_count(node) > 256 { fail expansion_limit() }
+        let items = std.buf.new<std.json.Value>()
+        for i in 0..doc.child_count(node) {
+            let .Some(child) = doc.at(node, i) else { fail invalid_template() }
+            items.push(yaml_context(doc, child)?)
+        }
+        return .List { items: move items }
+    }
+    if doc.kind(node) != .Map || doc.pair_count(node) > 256 { fail invalid_template() }
+    let object = std.json.object()
+    for i in 0..doc.pair_count(node) {
+        let .Some(key) = doc.at(node, i*2) else { fail invalid_template() }
+        let .Some(name) = doc.as_str(key) else { fail invalid_template() }
+        let .Some(child) = doc.at(node, i*2+1) else { fail invalid_template() }
+        object.push(name, yaml_context(doc, child)?)
+    }
+    std.json.ObjectBuilder.finish(move object)
+}
+
+pub fn read_context(text: str, json: bool) -> Vec<Answer> fails { Fault } {
+    if text.len() > 1_048_576 { fail expansion_limit() }
+    let value = if json { std.json.Value.parse(text) catch { _ => fail invalid_template() } }
+        else {
+            let doc = yaml_doc(text) catch { _ => fail unsupported_template("nonportable YAML or duplicate keys") }
+            let .Some(root) = doc.root_id() else { fail invalid_template() }
+            if doc.doc_count() != 1 { fail invalid_template() }
+            yaml_context(doc, root)?
+        }
+    if !value.is_object() || !portable_input(value) { fail invalid_template() }
+    answer_map(value)?
+}
+
+pub fn context_str(values: Vec<Answer>, key: str, fallback: str = "") -> str fails { Fault } {
+    let .Some(value) = lookup_answer(values, key) else { return fallback.clone() }
+    if value.is_null() { return fallback.clone() }
+    let .Some(text) = value.as_str() else { fail invalid_template() }
+    text.clone()
+}
+
+pub fn context_paths(value: std.json.Value) -> Vec<str> fails { Fault } {
+    let .List { items } = value else { fail unsupported_template("a path list") }
+    let paths: Vec<str> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let .Some(path) = item.as_str() else { fail invalid_template() }
+        relative_path(path)?
+        if path.contains("*") || path.contains("[") || path.contains("?") || path.contains("{") || path.starts_with("!") {
+            fail unsupported_template("path patterns")
+        }
+        paths.push(path.clone())
+    }
+    paths
+}
+
+priv fn variable_name(name: str) -> bool {
+    good_id(name) && !name.starts_with("_") && !name.contains("-") && name.byte(0) >= 97 &&
+        !"true false none".split(" ").contains(name)
+}
+
+priv fn contains_jinja(text: str) -> bool {
+    text.contains("{{") || text.contains("{%") || text.contains("{#")
+}
+
+priv fn imported_strings(value: std.json.Value, literal: bool) -> bool {
+    let .List { items } = value else { return false }
+    for i in 0..items.len() {
+        let .Some(text) = items[i].as_str() else { return false }
+        if literal && contains_jinja(text) { return false }
+    }
+    true
+}
+
+priv fn import_question(entry: Answer, mut doc: Imported, inspect: bool) -> Question fails { Fault } {
+    let cookie = doc.cookie
+    if !variable_name(entry.key) { fail unsupported_template("variable name") }
+    let q = Question { key: entry.key.clone(), kind: "string", description: "", required: true, secret: false, when: "", pattern: "" }
+    let choices: Option<std.json.Value> = .None
+    let declared = ""
+    if entry.value.is_object() {
+        if cookie { fail unsupported_template("structured Cookiecutter variables") }
+        let attrs = answer_map(entry.value)?
+        for attr in attrs {
+            if attr.key == "secret" { fail unsupported_template("secret question") }
+            if !"type help default choices".split(" ").contains(attr.key) { fail unsupported_template("Copier question configuration") }
+        }
+        declared = context_str(attrs, "type")?
+        q.description = context_str(attrs, "help")?
+        choices = lookup_answer(attrs, "choices")
+        q.initial = lookup_answer(attrs, "default")
+    } else if cookie && entry.value.is_array() {
+        choices = .Some(entry.value.clone())
+        q.initial = .Some(entry.value.at(0) catch { _ => fail invalid_template() })
+    } else { q.initial = .Some(entry.value.clone()) }
+    if choices is .Some(value) {
+        let .List { items } = value else { fail unsupported_template("labelled choices") }
+        if items.len() == 0 || !declared.is_empty() && declared != "str" { fail unsupported_template("non-string choices") }
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let .Some(label) = item.as_str() else { fail unsupported_template("non-string choices") }
+            if label.is_empty() || q.labels.contains(label) { fail unsupported_template("dynamic or ambiguous choices") }
+            if contains_jinja(label) {
+                if inspect || label.contains("{{") { fail unsupported_template("dynamic or ambiguous choices") }
+                doc.choice_requirement = "Question ${entry.key} has dynamic or ambiguous choices. Use literal labels."
+            }
+            q.labels.push(label.clone())
+            q.choices.push(item.clone())
+        }
+        q.kind = "choice"
+    } else if !cookie && q.initial is .Some(initial) && initial.is_array() {
+        if !(declared.is_empty() || declared == "yaml" || declared == "json") || !imported_strings(initial, true) {
+            fail unsupported_template("expected a literal string list")
+        }
+        q.kind = "list"
+    } else if !declared.is_empty() {
+        q.kind = match declared {
+            "str" => "string",
+            "int" => "integer",
+            "bool" => "boolean",
+            _ => fail unsupported_template("custom question type"),
+        }
+    } else if q.initial is .Some(item) {
+        if item.is_bool() { q.kind = "boolean" }
+        else if item.as_i64().is_some() && !cookie { q.kind = "integer" }
+        else if !item.is_str() { fail unsupported_template(if cookie { "expected a string or boolean default" } else { "non-scalar default" }) }
+    }
+    if q.initial is .Some(item) {
+        if item.as_str() is .Some(text) {
+            if q.kind != "string" && q.kind != "choice" { fail unsupported_template("typed Jinja default") }
+            if text.is_empty() { q.required = false }
+            q.initial = .Some(.Str { value: translate_jinja(text, cookie, doc.questions)? })
+        } else if !q.accepts(item)? { fail unsupported_template("typed default") }
+    }
+    q
+}
+
+priv fn configure_import(mut doc: Imported, rows: Vec<Answer>, descriptor: str, inspect: bool) fails { Fault } {
+    let secrets: Vec<str> = []
+    if !doc.cookie && lookup_answer(rows, "_secret_questions") is .Some(list) {
+        doc.unsupported("_secret_questions")
+        secrets = context_paths(list)?
+    }
+    for entry in rows {
+        if secrets.contains(entry.key) { continue }
+        if entry.key.starts_with("_") {
+            let key = entry.key.clone()
+            if doc.cookie && key == "_copy_without_render" {
+                doc.literal = context_paths(entry.value)?
+            } else if !doc.cookie && key == "_templates_suffix" {
+                let suffix = context_str(rows, key)?
+                if suffix.len() < 2 || !suffix.starts_with(".") || suffix[1..suffix.len()].contains(".") ||
+                    suffix.contains("/") || suffix.contains("{") { fail unsupported_template("unsupported template suffix") }
+                doc.report.suffix = move suffix
+            } else if !doc.cookie && key == "_subdirectory" {
+                let path = context_str(rows, key)?
+                if path.contains("{") { fail unsupported_template("dynamic template root") }
+                if path != "." { relative_path(path)? }
+                doc.report.root = move path
+            } else if !doc.cookie && key == "_answers_file" {
+                managed_path(context_str(rows, key)?)?
+            } else {
+                doc.unsupported(if good_id(key) { key.clone() } else { "custom configuration" })
+            }
+            continue
+        }
+        let question = import_question(entry, mut doc, inspect) catch {
+            Fault { code: "UNSUPPORTED_TEMPLATE", message, .. } => {
+                let question = if variable_name(entry.key) { " ${entry.key}" } else { "" }
+                doc.unsupported("$descriptor (question configuration$question, $message)")
+                continue
+            },
+            err => fail err,
+        }
+        doc.questions.push(move question)
+    }
+}
+
+pub fn import_template(files: Vec<Blob>, mode: str, skip: Vec<str> = [], inspect: bool = true) -> Imported fails { Fault } {
+    let doc = Imported { cookie: mode == "cookiecutter" }
+    if doc.cookie { doc.report.suffix = "" }
+    let found = false
+    for file in files {
+        if doc.cookie && file.path.starts_with("hooks/") { doc.unsupported("hooks") }
+        let marker = if doc.cookie { file.path == "cookiecutter.json" }
+            else { file.path == "copier.yml" || file.path == "copier.yaml" }
+        if !marker { continue }
+        if found { fail problem(2, "AMBIGUOUS_RENDERER", "Keep exactly one template descriptor for this renderer.") }
+        found = true
+        let rows = read_context(text_input(file)?, doc.cookie) catch {
+            Fault { code: "UNSUPPORTED_TEMPLATE", message, .. } => { doc.unsupported("${file.path}: $message"); continue },
+            err => fail err,
+        }
+        configure_import(mut doc, rows, file.path, inspect) catch {
+            Fault { code: "UNSUPPORTED_TEMPLATE", message, .. } => doc.unsupported("${file.path} (template configuration, $message)"),
+            err => fail err,
+        }
+    }
+    if !found { fail problem(2, "TEMPLATE_MISSING", "Choose a directory containing the requested renderer's template descriptor.") }
+    collect_inputs(mut doc, files, skip, inspect)?
+    doc
+}

@@ -1,0 +1,98 @@
+namespace afterborn
+
+pub fn verify_task_inventory(lock: Lock, pending: bool) fails { Fault } {
+    let expected: Map<str, TemplateTask> = Map.new()
+    let native: Set<str> = Set.new()
+    for pin in lock.sources {
+        if pin.source.renderer == "native" { let _ = native.insert(pin.source.id.clone()) }
+        if pin.tasks.len() > 16 { fail invalid_lock() }
+        let seen: Set<str> = Set.new()
+        for task in pin.tasks {
+            if !good_id(task.id) || !seen.insert(task.id.clone()) || task.runtime != "lua" ||
+                task.script_hash.len() != 64 || !git_oid(task.script_hash) { fail invalid_lock() }
+            managed_path(task.input)?
+            managed_path(task.output)?
+            if task.phase == "post" {
+                if !task.output_blob.is_empty() || !task.input_hash.is_empty() || task.output.contains("/") { fail invalid_lock() }
+                continue
+            }
+            if task.phase != "prepare" || !git_oid(task.input_hash) || task.input_hash.len() != 64 { fail invalid_lock() }
+            if pending && task.output_blob.is_empty() { continue }
+            if !git_oid(task.output_blob) { fail invalid_lock() }
+            let path = pin.source.output_path(task.output)
+            let key = "${pin.source.id}\0$path"
+            if expected.contains(key) { fail invalid_lock() }
+            expected.insert(move key, task.clone())
+        }
+    }
+    if expected.is_empty() && native.is_empty() { return }
+    for raw in pristine_inputs(lock) {
+        let key = "${raw.owner}\0${raw.path}"
+        if expected.lookup(key) is .Some(task) {
+            if raw.blob != task.output_blob || raw.origin != "$TEMPLATE_FILE/${task.id}" || raw.mode != "100644" { fail invalid_lock() }
+            let _ = expected.remove(key)
+        } else if native.contains(raw.owner) && raw.origin.starts_with("$TEMPLATE_FILE/") { fail invalid_lock() }
+    }
+    if !expected.is_empty() { fail invalid_lock() }
+}
+
+pub fn missing_prepared() -> Fault {
+    problem(6, "TASK_BASE_MISSING", "This clone lacks a prepared baseline. Review afterborn task restore --dry-run and approve only the locked transformation, then retry.")
+}
+
+pub fn only_missing_outputs(accepted: Pin, observed: Pin) -> bool {
+    if accepted.tasks.len() != observed.tasks.len() { return false }
+    let actual = observed.clone()
+    let missing = false
+    for i in 0..actual.tasks.len() {
+        if actual.tasks[i].phase == "prepare" && actual.tasks[i].output_blob.is_empty() {
+            actual.tasks[i].output_blob = accepted.tasks[i].output_blob.clone()
+            missing = true
+        }
+    }
+    missing && actual == accepted
+}
+
+priv fn restore_task_output(store: str, p: Project, pin: Pin, task: TemplateTask, offline: bool, cache: str)
+    -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let lease = repository(p.root, pin.source, offline, p.access)?
+    defer lease.release()
+    let key = preparation_approval(p.root, pin, task)
+    let opts = RenderOptions { root: p.root.clone(), historical: true, collect: key.clone(), pristine: cache.clone() }
+    opts.recover_rules(p.lock, pin)
+    let rendered = render_source(store, lease.dir, pin.source, .Some(pin.clone()), opts)?
+    if !only_missing_outputs(pin, rendered.pin) { fail stale() }
+    lease.verify()?
+    preflight(p, workspace(p)?)?
+    prepare_result(p.root, rendered.job, key, task.output_blob)?
+}
+
+pub fn restore_tasks(q: Request, store: str) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    allowed_task_flags(q, "--source --dry-run --approve")?
+    if q.words.len() != 1 || q.has("--dry-run") != q.value("--approve").is_empty() { fail task_args() }
+    let p = open_project()?
+    preflight(p, workspace(p)?)?
+    prepare_store(store, p)?
+    let selected = q.value("--source")
+    if !selected.is_empty() && previous(p.lock.sources, selected).is_none() { fail usage("Unknown task source.") }
+    let rows: Vec<TaskReview> = []
+    let options = RenderOptions { root: p.root.clone() }
+    for pin in p.lock.sources {
+        if !selected.is_empty() && pin.source.id != selected { continue }
+        for task in pin.tasks {
+            if task.phase != "prepare" { continue }
+            let key = preparation_approval(p.root, pin, task)
+            if options.pristine.is_empty() {
+                if previous_output(store, options, key, task.output_blob, true)?.is_some() { continue }
+                options.pristine = pristine_cache(p.root, p.lock)?
+            }
+            if previous_output(store, options, key, task.output_blob)?.is_some() { continue }
+            let approval = task_hash("restore-v1\0${p.head}\0$key\0${task.output_blob}")
+            if q.value("--approve") == approval { return restore_task_output(store, p, pin, task, q.offline(), options.pristine)? }
+            rows.push(TaskReview { source: pin.source.id.clone(), task: task.clone(), state: "missing",
+                revision: pin.revision.clone(), head: p.head.clone(), approval: move approval })
+        }
+    }
+    if !q.has("--dry-run") { fail missing_approval() }
+    task_reply(rows)
+}

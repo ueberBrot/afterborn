@@ -1,0 +1,142 @@
+namespace afterborn
+
+layer Pages(move first: str, move second: str): Provider {
+    fn get(url: str) -> ProviderPage fails { Fault } {
+        if url == first {
+            let headers = http.ClientHeaders.new()
+            headers.append("link", r#"<https://other.invalid/repositories>; rel="next""#) catch { _ => fail provider_error() }
+            return ProviderPage { status: 200, headers: move headers, body: r#"[{"path_with_namespace":"a/b","http_url_to_repo":"https://git.test/a/b.git"}]"# }
+        }
+        if url == second {
+            return ProviderPage { status: 200, body: r#"[{"path_with_namespace":"a/c","http_url_to_repo":"https://account@git.test/a/c.git"}]"# }
+        }
+        fail provider_error()
+    }
+}
+
+layer DeniedPage: Provider {
+    fn get(_url: str) -> ProviderPage fails { Fault } {
+        let headers = http.ClientHeaders.new()
+        headers.append("retry-after", "34") catch { _ => fail provider_error() }
+        ProviderPage { status: 429, headers: move headers, body: "private response" }
+    }
+}
+
+test "provider pages are rebuilt under the approved origin" {
+    let d = Discovery { provider: "gitlab", host: "https://git.test", query: "a", limit: 2 }
+    provide { Pages("https://git.test/api/v4/projects?search=a&per_page=2&page=1",
+            "https://git.test/api/v4/projects?search=a&per_page=2&page=2") } {
+        let reply = discover(d)?
+        assert reply.data.contains("\"pages\":2")
+        assert reply.data.contains("https://git.test/a/c.git")
+        assert !reply.data.contains("account") && !reply.data.contains("other.invalid")
+    }
+}
+
+test "provider errors are bounded and never echo bodies or credential values" {
+    provide { DeniedPage } {
+        let d = Discovery { provider: "github", host: "https://api.github.com", query: "sample" }
+        let .Err(fault) = try discover(d) else { fail provider_error() }
+        assert fault.code == "PROVIDER_LIMIT" && fault.message.contains("34 seconds")
+        assert !fault.message.contains("private")
+    }
+    for token in ["", "bad header", "value\nHeader: bad", "value\r", "a\0b"] {
+        assert (try discovery_header("gitlab", token)).is_err()
+    }
+    for url in ["ssh://git.test/path", "https://git.test/a.git?token=bad", "https://git.test/../b", "file:///local"] {
+        assert (try public_locator(url)).is_err()
+    }
+}
+
+test "incomplete search results are marked, never forwarded as another origin" {
+    let d = Discovery { provider: "forgejo", host: "https://git.test", query: "red & blue" }
+    assert d.endpoint(2, 4) == "https://git.test/api/v1/repos/search?q=red%20%26%20blue&limit=25&page=2"
+    let page = ProviderPage { status: 200 }
+    assert (try next_offset("bitbucket-dc", page, .Null, 0, 1)).is_err()
+}
+
+test "Bitbucket starts Cloud searches at page one and Data Center searches at offset zero" {
+    let cloud = Discovery { provider: "bitbucket", host: "https://git.test", workspace: "team", query: "red & blue", limit: 80 }
+    assert cloud.endpoint(1, 0) == "https://git.test/2.0/repositories/team?q=name%20~%20%22red%20%26%20blue%22&pagelen=50&page=1"
+    let dc = Discovery { provider: "bitbucket-dc", host: "https://git.test", query: "red & blue", limit: 80 }
+    assert dc.endpoint(1, 0) == "https://git.test/rest/api/latest/repos?name=red%20%26%20blue&limit=50&start=0"
+}
+
+test "GitHub normalizes default HTTPS origins before routing to public search" {
+    for host in ["https://API.GITHUB.COM", "https://api.github.com:443/", "https://api.github.com"] {
+        let q = parse(["search", "starter", "--provider", "github", "--host", host.clone()])?
+        let d = discovery_input(q)?
+        assert d.endpoint(1, 0) == "https://api.github.com/search/repositories?q=starter&per_page=25&page=1"
+    }
+}
+
+test "repeatable link lists and scalar pagination headers are parsed separately" {
+    let headers = http.ClientHeaders.new()
+    for rel in ["prev", "next"] {
+        headers.append("link", "<https://git.test/$rel>; rel=\"$rel\"")?
+        headers.append("x-total-count", "7")?
+        headers.append("x-ratelimit-remaining", "0")?
+    }
+    let page = ProviderPage { status: 403, headers: move headers }
+    assert page.header("link").contains("rel=\"next\"")
+    assert page.header("x-total-count") == "7"
+    let .Err(err) = try page.ensure_success() else { fail provider_error() }
+    assert err.code == "PROVIDER_LIMIT"
+    let body = std.json.Value.parse(r#"{"next":"https://api.test/list?page=6&pagelen=10"}"#) catch { _ => fail provider_error() }
+    let (page_id, partial) = cloud_next(body, 1, 50)
+    assert page_id == 0 && partial
+    let (usable, truncated) = cloud_next(body, 1, 10)
+    assert usable == 6 && !truncated
+}
+
+test "discovery chooses an available CA bundle and never falls back from an explicit private CA" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Env.Test } {
+        assert provider_trust("")? == ""
+        std.sys.Fs.make_dir_all("/etc/pki/tls/certs")?
+        let linux = "/etc/pki/tls/certs/ca-bundle.crt"
+        std.sys.Fs.write(linux, [1])?
+        assert provider_trust("")? == linux
+        assert (try provider_trust("/private.pem")).is_err()
+        std.sys.Fs.write("/private.pem", [2])?
+        assert provider_trust("/private.pem")? == "/private.pem"
+        std.sys.Fs.make_dir_all("/etc/ssl/certs")?
+        let debian = "/etc/ssl/certs/ca-certificates.crt"
+        std.sys.Fs.write(debian, [3])?
+        assert provider_trust("")? == debian
+        std.sys.Env.Test.set("SSL_CERT_FILE", "/custom.pem")
+        assert provider_trust("")? == ""
+        assert provider_trust("/private.pem")? == "/private.pem"
+    }
+}
+
+test "discovery checks for cancellation even on immediate TLS success" {
+    provide { std.sys.Signals.Test } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close()?
+        check_discovery_signals(signals)?
+        std.sys.Signals.Test.inject(.Term)
+        let .Err(error) = try check_discovery_signals(signals) else { fail provider_error() }
+        let fault = transport_fault(error)
+        assert fault.status == 130 && fault.code == "CANCELLED"
+    }
+}
+
+test "discovery bounds a stalled resolver and gives the interrupt descriptor priority over a ready dial" {
+    provide { std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live } {
+        let cmd = std.sys.command("/bin/cat")
+        cmd.env = .Some([])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer child.abort()
+        let until = std.sys.Clock.now() + 5_000_000
+        let .Err(http.FetchError.Timeout {}) = try await_addresses(mut child, -1, until, "local") else { fail provider_error() }
+        let ready = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+        defer std.os.close(move ready)?
+        let signal_fd = ready.borrow().raw_fd()
+        let end = std.sys.Clock.now() + 1_000_000_000
+        let .Err(http.FetchError.Cancelled {}) = try await_addresses(mut child, signal_fd, end, "local") else { fail provider_error() }
+        let .Err(err) = try dial_until(ready, signal_fd, end) else { fail provider_error() }
+        assert err.kind == std.sys.io_of(std.os.EINTR, "").kind
+    }
+}

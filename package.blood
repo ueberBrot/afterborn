@@ -1,0 +1,52 @@
+Package {
+    name: "afterborn"
+    version: "0.0.0"
+    entry: "afterborn.main"
+    toolchain: "0.0.28"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "renameat2", "renamex_np", "rmdir",
+            "TLS_client_method",
+            "SSL_CTX_new",
+            "SSL_CTX_free",
+            "SSL_CTX_load_verify_file",
+            "SSL_CTX_set_default_verify_paths",
+            "SSL_CTX_set_verify",
+            "SSL_CTX_ctrl",
+            "SSL_new",
+            "SSL_free",
+            "SSL_set_fd",
+            "SSL_ctrl",
+            "SSL_get0_param",
+            "X509_VERIFY_PARAM_set1_ip_asc",
+            "X509_VERIFY_PARAM_set_hostflags",
+            "SSL_set1_host",
+            "ERR_clear_error",
+            "SSL_connect",
+            "SSL_get_verify_result",
+            "SSL_read",
+            "SSL_write",
+            "SSL_get_error"
+        ]
+        macos: Link { libs: ["ssl", "crypto"], lib_dirs: ["node_modules/.cache/afterborn/openssl-3.5.10"] }
+        linux: Link { libs: ["ssl", "crypto"], lib_dirs: ["node_modules/.cache/afterborn/openssl-3.5.10"] }
+    }
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "lua", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

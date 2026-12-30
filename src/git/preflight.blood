@@ -1,0 +1,171 @@
+namespace afterborn
+
+pub struct Workspace { admin: str, common: str, branch: str }
+
+pub fn workspace(p: Project) -> Workspace needs { std.sys.Host } fails { Fault } {
+    let dir = git(p.root, ["rev-parse", "--absolute-git-dir"])?
+    let common = git(p.root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let branch = run_git(p.root, ["symbolic-ref", "-q", "HEAD"])?
+    Workspace { admin: move dir, common: move common, branch: if branch.status == 0 { branch.scalar()? } else { "" } }
+}
+
+pub fn Workspace.journal(ws: Workspace) -> str { "${ws.admin}/afterborn.pending.json" }
+
+pub fn stale() -> Fault { problem(5, "STALE_PLAN", "The saved plan no longer matches this checkout and its reviewed inputs. Generate a new plan.") }
+pub fn busy() -> Fault { problem(5, "BUSY", "Another operation owns this repository. Inspect git status and afterborn status.") }
+
+pub fn no_foreign_operation(ws: Workspace) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    for name in ["MERGE_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "index.lock"] {
+        if optional_stat("${ws.admin}/$name")?.is_some() { fail busy() }
+    }
+}
+
+pub fn preflight(p: Project, ws: Workspace) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if optional_stat(ws.journal())?.is_some() || optional_stat("${ws.common}/afterborn.pending.json")?.is_some() { fail busy() }
+    let linked = "${ws.common}/worktrees"
+    if optional_stat(linked)?.is_some() {
+        for entry in std.sys.Fs.list(linked)? {
+            if optional_stat("$linked/${entry.name}/afterborn.pending.json")?.is_some() { fail busy() }
+        }
+    }
+    check_workspace(p, ws)?
+}
+
+pub fn check_workspace(p: Project, ws: Workspace) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    no_foreign_operation(ws)?
+    if optional_stat("${ws.admin}/CHERRY_PICK_HEAD")?.is_some() { fail busy() }
+    if !ws.branch.starts_with("refs/heads/") { fail problem(5, "NO_BRANCH", "Switch to a committed branch before updating.") }
+    if git(p.root, ["rev-parse", "HEAD"])? != p.head || git(p.root, ["symbolic-ref", "HEAD"])? != ws.branch { fail stale() }
+    check_policy(p, ws)?
+    check_attributes(p.root, "", git(p.root, ["ls-files", "-z"])?)?
+    let tracked = git(p.root, ["ls-files", "-v", "-z"])?
+    for path in tracked.split("\0") {
+        if !path.is_empty() && !path.starts_with("H ") {
+            fail problem(5, "UNSUPPORTED_INDEX", "Resolve conflicts and disable sparse or assume-unchanged entries first.")
+        }
+    }
+    if !git(p.root, ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=none"])?.is_empty() ||
+        !accepted_controls(p)? {
+        fail problem(5, "DIRTY", "Commit tracked edits before planning or applying an update.")
+    }
+    if p.accepted.is_empty() {
+        if !git(p.root, ["ls-files", "--others", "--exclude-standard", "-z"])?.is_empty() {
+            fail problem(5, "DIRTY", "Commit or set aside untracked files before adoption.")
+        }
+        return
+    }
+    let exact = run_git(p.root, ["cat-file", "blob", "${p.head}:afterborn.toml"])?
+    if exact.status != 0 || exact.text()? != p.config { fail problem(5, "DIRTY", "Commit the desired project manifest before updating.") }
+}
+
+pub struct PathClaims {
+    files: Set<str> = Set.new(),
+    directories: Set<str> = Set.new(),
+}
+
+pub fn PathClaims.add(mut claims: PathClaims, path: str) fails { Fault } {
+    let key = filename_key(path)?
+    let _ = claims.files.insert(key.clone())
+    while key.contains("/") {
+        key = std.path.parent(key) catch { _ => fail unsafe_path() }
+        let _ = claims.directories.insert(key.clone())
+    }
+}
+
+pub fn PathClaims.overlaps(claims: PathClaims, path: str) -> bool fails { Fault } {
+    let key = filename_key(path)?
+    if claims.directories.contains(key) { return true }
+    loop {
+        if claims.files.contains(key) { return true }
+        if !key.contains("/") { return false }
+        key = std.path.parent(key) catch { _ => fail unsafe_path() }
+    }
+}
+
+pub fn conflict_parent(repo: str, before: str, conflicts: Vec<str>) -> Option<str> needs { std.sys.Host } fails { Fault } {
+    let claims = PathClaims {}
+    for path in conflicts { claims.add(path)? }
+    if claims.directories.is_empty() { return .None }
+    for path in git(repo, ["ls-tree", "-rz", "--name-only", before.clone()])?.split("\0") {
+        if !path.is_empty() && claims.directories.contains(filename_key(path)?) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+pub fn escaped_path(name: str) -> str {
+    let label = ""
+    for c in quote(name).chars() {
+        if c < '\u{7f}' { label.push_char(c); continue }
+        let code: u32 = c
+        label.push("\\u{")
+        std.text.push_hex_u64(mut label, code.to_u64(), 4)
+        label.push("}")
+    }
+    label
+}
+
+priv fn check_nested_roots(root: str, paths: Vec<str>) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let checked: Map<str, bool> = Map.new()
+    for name in paths {
+        relative_path(name)?
+        let prefix = ""
+        for part in name.split("/") {
+            if !prefix.is_empty() { prefix.push("/") }
+            prefix.push(part)
+            if checked.lookup(prefix) is .Some(directory) {
+                if !directory { break }
+                continue
+            }
+            let dir = "$root/$prefix"
+            let info = optional_stat(dir)?
+            let directory = if info is .Some(stat) { stat.kind == .Dir } else { false }
+            if prefix != name { checked.insert(prefix.clone(), directory) }
+            if !directory { break }
+            if optional_stat("$dir/.git")?.is_some() {
+                fail problem(5, "UNTRACKED_COLLISION", "A nested Git checkout occupies ${quote(prefix)}. Move it before updating this path.")
+            }
+        }
+    }
+}
+
+pub fn check_collisions(p: Project, paths: Vec<str>) needs { std.sys.Host } fails { Fault } {
+    let claims = PathClaims {}
+    for name in paths { claims.add(name)? }
+    let others = git(p.root, ["ls-files", "--others", "-z"])?
+    for other in others.split("\0") {
+        if other.is_empty() { continue }
+        let end = if other.ends_with("/") { other.len() - 1 } else { other.len() }
+        let collision = claims.overlaps(other[0..end]) catch {
+            Fault { code: "UNSAFE_PATH", .. } => fail problem(5, "UNSAFE_PATH", "Rename or move the untracked or ignored path ${escaped_path(other)}. Its combining or invisible characters prevent a reliable comparison."),
+            _ => ?,
+        }
+        if collision { fail problem(5, "UNTRACKED_COLLISION", "Move the untracked or ignored path ${quote(other)} before applying this change.") }
+    }
+    check_nested_roots(p.root, paths) catch {
+        std.sys.IoError { .. } => fail problem(5, "UNSAFE_PATH", "Check directory permissions. Afterborn could not rule out a nested Git checkout."),
+        _ => ?,
+    }
+}
+test "claims match whole paths and ancestors without capturing similarly named siblings" {
+    verify.property(seed: 2181, trials: 128) { mut t =>
+        let names = ["app", "App", "app/x", "app/y", "app/x/y", "APP/X", "app/xy", "apple", "other/app", "other"]
+        let selected: Vec<str> = []
+        let claims = PathClaims {}
+        for name in names {
+            if t.pick(2) == 0 { continue }
+            if (try claims.add(name)).is_err() { return false }
+            let .Ok(key) = try filename_key(name) else { return false }
+            selected.push(move key)
+        }
+        for name in names {
+            let .Ok(key) = try filename_key(name) else { return false }
+            let expected = false
+            for path in selected {
+                if path == key || path.starts_with("$key/") || key.starts_with("$path/") { expected = true }
+            }
+            let .Ok(overlap) = try claims.overlaps(name) else { return false }
+            if overlap != expected { return false }
+        }
+        true
+    }
+}

@@ -1,0 +1,142 @@
+namespace afterborn
+
+@derive(std.Json, Eq)
+pub struct Ownership {
+    path: str,
+    source: str,
+    strategy: str,
+    @std.Json(omit_empty) keys: Vec<str> = [],
+    @std.Json(omit_empty) start: str = "",
+    @std.Json(omit_empty) end: str = "",
+}
+
+@derive(std.Json, Eq)
+pub struct Contribution {
+    owner: str,
+    origin: str,
+    blob: str,
+    @std.Json(omit_empty) rules: Vec<u64> = [],
+}
+
+@derive(std.Json, Eq)
+pub struct Decision { path: str, choice: str }
+
+pub fn invalid_policy() -> Fault {
+    problem(2, "INVALID_POLICY", "Check each owner path, strategy, source and non-overlapping selectors.")
+}
+
+pub fn structured(strategy: str) -> bool {
+    strategy == "deep-merge" || strategy == "managed-block" || strategy == "append-unique"
+}
+
+pub fn selector_parts(path: str) -> Vec<str> fails { Fault } {
+    if path.len() > 1024 { fail invalid_policy() }
+    let keys = path.split(".")
+    if keys.is_empty() || keys.len() > 24 { fail invalid_policy() }
+    for key in keys {
+        if key.is_empty() || key.contains("\0") || key.contains("\n") || key.contains("\r") { fail invalid_policy() }
+    }
+    keys
+}
+
+pub fn check_owners(owners: Vec<Ownership>, sources: Vec<Source>) fails { Fault } {
+    let ids: Set<str> = Set.new()
+    for source in sources { let _ = ids.insert(source.id.clone()) }
+    let keys: Set<str> = Set.new()
+    let parents: Set<str> = Set.new()
+    let files: Map<str, str> = Map.new()
+    let writers: Set<str> = Set.new()
+    let markers: Set<str> = Set.new()
+    if owners.len() > 512 { fail invalid_policy() }
+    for owner in owners {
+        managed_path(owner.path)?
+        let strategy = owner.strategy.clone()
+        if !ids.contains(owner.source) || !writers.insert("${owner.path}\0${owner.source}") ||
+            !structured(strategy) && !"three-way create-only preserve replace manual".split(" ").contains(strategy) {
+            fail invalid_policy()
+        }
+        if files.lookup(owner.path) is .Some(earlier) &&
+            (earlier != strategy || !structured(strategy)) {
+            fail problem(5, "OVERLAPPING_OWNER", "Shared ownership of ${quote(owner.path)} requires disjoint keys, blocks or an append-only list.")
+        }
+        files.insert(owner.path.clone(), strategy.clone())
+        if (strategy == "deep-merge") != !owner.keys.is_empty() || owner.keys.len() > 128 { fail invalid_policy() }
+        if strategy == "managed-block" {
+            for marker in [owner.start.clone(), owner.end.clone()] {
+                if marker.is_empty() || marker.len() > 512 || marker.contains("\n") || marker.contains("\r") ||
+                    !markers.insert("${owner.path}\0$marker") { fail invalid_policy() }
+            }
+        } else if !owner.start.is_empty() || !owner.end.is_empty() { fail invalid_policy() }
+        for selector in owner.keys {
+            let parts = selector_parts(selector)?
+            let key = owner.path.clone()
+            for i in 0..parts.len() {
+                key.push("\0${parts[i]}")
+                if keys.contains(key) || i+1 == parts.len() && parents.contains(key) {
+                    fail problem(5, "OVERLAPPING_KEYS", "More than one selector owns ${quote(selector)} in ${quote(owner.path)}.")
+                }
+                if i+1 == parts.len() { let _ = keys.insert(key.clone()) }
+                else { let _ = parents.insert(key.clone()) }
+            }
+        }
+    }
+}
+
+pub fn owner_rules(doc: toml.Value, sources: Vec<Source>) -> Vec<Ownership> fails { Fault } {
+    let result: Vec<Ownership> = []
+    for row in table_list(doc, "owners")? {
+        allow_keys(row, "source path strategy keys start end")?
+        let item = Ownership {
+            source: field(row, "source", "")?, path: field(row, "path", "")?,
+            strategy: field(row, "strategy", "three-way")?, keys: string_list(row, "keys")?,
+            start: field(row, "start", "")?, end: field(row, "end", "")?,
+        }
+        result.push(move item)
+    }
+    check_owners(result, sources)?
+    result
+}
+
+pub fn owners_for(owners: Vec<Ownership>, path: str) -> Vec<Ownership> {
+    let out: Vec<Ownership> = []
+    for owner in owners { if owner.path == path { out.push(owner.clone()) } }
+    out
+}
+
+pub fn with_owners(q: Request, text: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if !q.has("--owners") { return text.clone() }
+    let extra = read_text(q.value("--owners"))?
+    let doc = toml.parse(extra) catch { _ => fail invalid_policy() }
+    allow_keys(doc, "owners")?
+    if table_list(doc, "owners")?.is_empty() { fail invalid_policy() }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let content = std.text.replace(std.text.replace(extra, "\r\n", "\n"), "\n", eol)
+    "$text$eol$content"
+}
+
+pub fn review_decisions(q: Request) -> Vec<Decision> fails { Fault } {
+    let result: Vec<Decision> = []
+    let seen: Set<str> = Set.new()
+    for opt in ["--keep-local", "--take-upstream"] {
+        for path in q.all(opt) {
+            managed_path(path)?
+            if !seen.insert(path.clone()) { fail usage("Choose only one resolution for each path.") }
+            result.push(Decision { path: path.clone(), choice: if opt == "--keep-local" { "local" } else { "upstream" } })
+        }
+    }
+    result
+}
+
+pub fn decision_required(path: str, why: str) -> Fault {
+    problem(5, "DECISION_REQUIRED", "${quote(path)} — $why. Review with plan --keep-local PATH or --take-upstream PATH, then --save FILE.")
+}
+
+test "file owners reject overlapping parent keys even in reversed declaration order" {
+    let sources: Vec<Source> = [Source { id: "app", repo: "local" }, Source { id: "ci", repo: "ci" }]
+    let a = Ownership { path: "config.json", source: "app", keys: ["server"], strategy: "deep-merge" }
+    let b = Ownership { path: "config.json", source: "ci", keys: ["server.port"], strategy: "deep-merge" }
+    assert (try check_owners([a.clone(), b.clone()], sources)).is_err()
+    assert (try check_owners([b.clone(), a.clone()], sources)).is_err()
+    b.keys = ["service"]
+    check_owners([b.clone(), a.clone()], sources)?
+}

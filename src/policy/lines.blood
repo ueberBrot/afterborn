@@ -1,0 +1,219 @@
+namespace afterborn
+
+pub fn slice_edit(text: str, start: u64, end: u64, replacement: str) -> str {
+    let out = text[0..start].clone()
+    out.push(replacement)
+    out.push(text[end..text.len()])
+    out
+}
+
+pub fn eol_for(text: str) -> str { if text.contains("\r\n") { "\r\n" } else { "\n" } }
+
+priv fn append_section(mut destination: str, text: str) {
+    let eol = eol_for(destination)
+    if !destination.is_empty() && !destination.ends_with("\n") { destination.push(eol) }
+    destination.push(std.text.replace(std.text.replace(text, "\r\n", "\n"), "\n", eol))
+}
+
+@derive(Copy)
+priv struct Block { begin: u64, start: u64, end: u64, after: u64 }
+
+priv fn bad_blocks(path: str) -> Fault {
+    problem(5, "INVALID_BLOCK", "Missing, duplicate or nested block markers in ${quote(path)}. Restore one complete pair of markers on separate lines for each owner.")
+}
+
+priv fn block(text: str, rule: Ownership) -> Option<Block> fails { Fault } {
+    let at: u64 = 0
+    let found: Option<Block> = .None
+    let start: u64 = 0
+    let begin: u64 = 0
+    while at < text.len() {
+        let line = std.bytes.find_byte(text, at, text.len(), 10)
+        let end = if line > at && text.byte(line-1) == 13 { line-1 } else { line }
+        let after = std.num.min(line+1, text.len())
+        if text[at..end] == rule.start {
+            if start != 0 || found.is_some() { fail bad_blocks(rule.path) }
+            begin = at
+            start = after
+        } else if text[at..end] == rule.end {
+            if start == 0 || found.is_some() { fail bad_blocks(rule.path) }
+            found = .Some(Block { begin, start, end: at, after })
+            start = 0
+        }
+        at = after
+    }
+    if start != 0 { fail bad_blocks(rule.path) }
+    found
+}
+
+pub fn validate_blocks(text: str, rules: Vec<Ownership>) fails { Fault } {
+    let spans: Vec<Block> = []
+    for rule in rules {
+        if block(text, rule)? is .Some(span) {
+            for other in spans {
+                if span.begin < other.after && other.begin < span.after { fail bad_blocks(rule.path) }
+            }
+            spans.push(span)
+        }
+    }
+}
+
+pub fn reject_foreign_block(rule: Ownership, text: str) fails { Fault } {
+    if block(text, rule)?.is_some() { fail bad_blocks(rule.path) }
+}
+
+pub fn combine_text(rule: Ownership, combined: str, next: str, first: bool) -> str fails { Fault } {
+    if rule.strategy == "append-unique" {
+        return append_entries("", combined, next, [])?.text
+    }
+    if rule.strategy == "deep-merge" { return combine_keys(rule, combined, next, first)? }
+    if rule.strategy == "managed-block" {
+        let .Some(span) = block(next, rule)? else { fail bad_blocks(rule.path) }
+        if !first {
+            if block(combined, rule)?.is_some() { fail bad_blocks(rule.path) }
+            let out = combined.clone()
+            append_section(mut out, next[span.begin..span.after])
+            return out
+        }
+    }
+    next.clone()
+}
+
+priv fn interior(text: str, span: Option<Block>) -> Option<str> {
+    let .Some(r) = span else { return .None }
+    .Some(std.text.replace(text[r.start..r.end].clone(), "\r\n", "\n"))
+}
+
+pub fn merge_blocks(old: str, local: str, incoming: str, rules: Vec<Ownership>, choice: str) -> str fails { Fault } {
+    validate_blocks(old, rules)?
+    validate_blocks(local, rules)?
+    validate_blocks(incoming, rules)?
+    let result = local.clone()
+    for rule in rules {
+        let a = interior(old, block(old, rule)?)
+        let pos = block(result, rule)?
+        let ours = interior(result, pos)
+        let target = block(incoming, rule)?
+        let b = interior(incoming, target)
+        if a.is_some() && ours.is_none() && choice.is_empty() { fail bad_blocks(rule.path) }
+        if ours == b || a == b { continue }
+        if ours != a && choice != "upstream" {
+            if choice == "local" { continue }
+            fail decision_required(rule.path, "the same block changed locally and upstream")
+        }
+        if pos is .Some(span) {
+            if b is .Some(contents) {
+                result = slice_edit(result, span.start, span.end, std.text.replace(contents, "\n", eol_for(result)))
+            } else { result = slice_edit(result, span.begin, span.after, "") }
+        } else if target is .Some(span) {
+            append_section(mut result, incoming[span.begin..span.after])
+        }
+    }
+    check_structured_size(result.len())?
+    validate_blocks(result, rules)?
+    result
+}
+
+pub struct Appended { text: str, introduced: Vec<str> }
+
+priv fn line_id(line: str) -> str { blob_digest(line, 64) }
+
+pub fn append_entries(old: str, local: str, incoming: str, introduced: Vec<str>) -> Appended fails { Fault } {
+    let before: Set<str> = Set.new()
+    let next: Set<str> = Set.new()
+    let mine: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let duplicate: Set<str> = Set.new()
+    for line in old.lines() { let _ = before.insert(line.clone()) }
+    for line in incoming.lines() { let _ = next.insert(line.clone()) }
+    for id in introduced { let _ = mine.insert(id.clone()) }
+    let distinct = next.len()
+    for line in local.lines() {
+        if !seen.insert(line.clone()) { let _ = duplicate.insert(line.clone()) }
+        else if !next.contains(line) { distinct += 1 }
+    }
+    if distinct > 100_000 { fail expansion_limit() }
+    let written: Vec<str> = []
+    let at: u64 = 0
+    let text = ""
+    while at < local.len() {
+        let end = std.bytes.find_byte(local, at, local.len(), 10)
+        let last = if end > at && local.byte(end-1) == 13 { end-1 } else { end }
+        let line = local[at..last].clone()
+        let after = std.num.min(end+1, local.len())
+        let id = line_id(line)
+        let owned = mine.contains(id) && before.contains(line) && !duplicate.contains(line)
+        if !owned || next.contains(line) {
+            text.push(local[at..after])
+            if owned { written.push(id.clone()) }
+        }
+        at = after
+    }
+    let eol = if local.is_empty() { eol_for(incoming) } else { eol_for(local) }
+    for line in incoming.lines() {
+        if line.is_empty() || before.contains(line) || !seen.insert(line.clone()) { continue }
+        if !text.is_empty() && !text.ends_with("\n") { text.push(eol) }
+        text.push("$line$eol")
+        written.push(line_id(line))
+    }
+    check_structured_size(text.len())?
+    Appended { text: move text, introduced: move written }
+}
+
+test "only exact entries still owned can be removed" {
+    let added = append_entries("", "first\r\ncommon\r\n", "common\nmanaged\nmanaged\n", [])?
+    assert added.text == "first\r\ncommon\r\nmanaged\r\n"
+    let changed = append_entries("common\nmanaged\n", added.text, "last", added.introduced)?
+    assert changed.text == "first\r\ncommon\r\nlast\r\n"
+    let ambiguous = append_entries("managed\n", "managed\nmanaged\n", "", added.introduced)?
+    assert ambiguous.text == "managed\nmanaged\n"
+    assert append_entries("deleted", "", "deleted", added.introduced)?.text == ""
+}
+
+test "retained list entries count once toward the distinct entry limit" {
+    let common = ""
+    for i in 0..49_999 { common.push("$i\n") }
+    for count in 50_000..=50_001 {
+        let old = "${common}old\n"
+        let next = "${common}new\n"
+        let changed = append_entries(old, old, next, [line_id("old")])?
+        assert changed.text == next && changed.introduced == [line_id("new")]
+        common.push("$count\n")
+    }
+    let other = ""
+    for i in 0..50_000 { other.push("other-$i\n") }
+    let .Err(limit) = try append_entries("", common, other, []) else { assert false; return }
+    assert limit.code == "RENDER_LIMIT"
+}
+
+test "managed blocks retain surrounding text and reject nested sections" {
+    let a = Ownership { path: "env", source: "app", strategy: "managed-block", start: "# a", end: "# /a" }
+    let b = Ownership { path: "env", source: "ci", strategy: "managed-block", start: "# b", end: "# /b" }
+    let old = "# a\n1\n# /a\n"
+    let merged = merge_blocks(old, "HEAD\r\n# a\r\n1\r\n# /a\r\nTAIL", "# a\n2\n# /a\n", [a.clone()], "")?
+    assert merged == "HEAD\r\n# a\r\n2\r\n# /a\r\nTAIL"
+    let rules: Vec<Ownership> = [a.clone(), b.clone()]
+    assert merge_blocks(old, old, old, rules, "")? == old
+    assert (try combine_text(b, old, "missing", false)).is_err()
+    let .Err(nested) = try merge_blocks(old, "# a\n# b\n# /b\n# /a", old, rules, "") else { assert false; return }
+    assert nested.code == "INVALID_BLOCK"
+}
+
+test "individually valid structured inputs cannot combine beyond the output limit" {
+    let large = std.text.repeat("a", 1_100_000)
+    let incoming = std.text.repeat("b", 1_000_000)
+    let rule = Ownership { path: "env", source: "app", strategy: "managed-block", start: "# a", end: "# /a" }
+    let .Err(blocked) = try merge_blocks("", large, "# a\n$incoming\n# /a\n", [rule], "") else { assert false; return }
+    assert blocked.code == "STRUCTURED_LIMIT"
+    let .Err(denied) = try append_entries("", large, incoming, []) else { assert false; return }
+    assert denied.code == "STRUCTURED_LIMIT"
+}
+
+test "duplicates in the first shared list do not count against the combined quota" {
+    let left = std.text.repeat("a", 600_000)
+    let right = std.text.repeat("b", 1_000_000)
+    let rule = Ownership { source: "app", path: "tools", strategy: "append-unique" }
+    let first = combine_text(rule, "", "$left\n$left\n", true)?
+    assert first == "$left\n"
+    assert combine_text(rule, first, right, false)? == "$left\n$right\n"
+}

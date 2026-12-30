@@ -1,0 +1,52 @@
+---
+import Fonts from "./Fonts.astro";
+---
+
+<Fonts />
+<script>
+  const search = document.querySelector("#starlight__search");
+
+  if (search) {
+    const labelSearch = () => {
+      const input = search.querySelector("input");
+
+      if (!input) {
+        return false;
+      }
+
+      input.setAttribute("aria-label", "Search the Afterborn guides");
+
+      return true;
+    };
+
+    if (!labelSearch()) {
+      const ready = new MutationObserver(() => {
+        if (labelSearch()) {
+          ready.disconnect();
+        }
+      });
+
+      ready.observe(search, { childList: true, subtree: true });
+    }
+  }
+
+  const tables = document.querySelectorAll(".sl-markdown-content table");
+
+  if (tables.length > 0) {
+    await document.fonts.ready;
+
+    const resize = new ResizeObserver((entries) => {
+      for (const { target } of entries) {
+        if (target.scrollWidth > target.clientWidth) {
+          target.setAttribute("tabindex", "0");
+        } else {
+          target.removeAttribute("tabindex");
+        }
+      }
+    });
+
+    for (const table of tables) {
+      resize.observe(table);
+    }
+  }
+</script>

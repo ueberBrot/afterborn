@@ -1,0 +1,151 @@
+---
+import { docs } from "../links.ts";
+import story from "../story.json";
+import { phases } from "./history.ts";
+
+import "./demo.css";
+---
+
+<div class="tinted">
+  <section
+    id="preview"
+    class="wrap story rehearsal"
+    aria-labelledby="demo-title"
+  >
+    <div>
+      <h2 id="demo-title">What survives an update?</h2>
+      <p>
+        You rename a service in your project. The template changes the version.
+        Git can keep both edits because they touch different lines.
+      </p>
+      <p>What if the next update changes the name, too?</p>
+      <a href={docs("conflicts")}>Resolve a conflict in Git</a>
+    </div>
+    <div class="example">
+      <div class="file">
+        <div class="file-title">
+          <strong>service.conf</strong>
+          <span data-revision>{phases.local.release}</span>
+        </div>
+        <div class="contents">
+          <div class="code-line" data-name-row>
+            <span>1</span>
+            <code>
+              name=<b data-name>{story.local.name}</b>
+            </code>
+          </div>
+          <div class="stages" hidden>
+            <div>
+              <span>Base</span>
+              <code>{story.stages.base.name}</code>
+            </div>
+            <div>
+              <span>Project</span>
+              <code data-project>{story.stages.project.name}</code>
+            </div>
+            <div>
+              <span>Template</span>
+              <code>{story.stages.template.name}</code>
+            </div>
+          </div>
+          {story.settings.map((setting, index) => (
+            <div class="code-line">
+              <span>{index + 2}</span>
+              <code>{setting}</code>
+            </div>
+          ))}
+          <div class="code-line removed" hidden>
+            <span>−</span>
+            <code>
+              version=<b data-before>{story.local.version}</b>
+            </code>
+          </div>
+          <div class="code-line" data-version-row>
+            <span data-sign>5</span>
+            <code>
+              version=<b data-version>{story.local.version}</b>
+            </code>
+          </div>
+        </div>
+        <form hidden autocomplete="off">
+          <p class="verdict" role="status" tabindex="-1">
+            {phases.local.message}
+          </p>
+          <label class="edit" for="service-name">
+            <span>Project name</span>
+            <input
+              id="service-name"
+              name="service"
+              type="text"
+              value={story.local.name}
+              spellcheck="false"
+              autocapitalize="none"
+              maxlength="48"
+              required
+            />
+          </label>
+          <div class="decisions" hidden>
+            <button class="primary" type="button" data-local>
+              Keep mine
+            </button>
+            <button class="quiet" type="button" data-incoming>
+              Use template
+            </button>
+            <button class="quiet" type="button" data-edit>
+              Write my own
+            </button>
+          </div>
+          <div class="buttons">
+            <button class="primary" type="submit">
+              {phases.local.label}
+            </button>
+            <button class="quiet" hidden type="button" data-abort>
+              Abort
+            </button>
+            <button class="line-link" type="reset">
+              Reset
+            </button>
+          </div>
+        </form>
+      </div>
+      <p class="privacy">Local example. Your input stays in this tab.</p>
+      <details class="walkthrough">
+        <summary>Read the update step by step</summary>
+        <ol>
+          <li>
+            In v3.0.0, you change <code>{story.base.name}</code> to{" "}
+            <code>{story.local.name}</code>.
+          </li>
+          <li>
+            In v3.1.0, the template sets{" "}
+            <code>version={story.clean.version}</code>. Your name stays{" "}
+            <code>{story.clean.name}</code>.
+          </li>
+          <li>
+            In v3.2.0, the template changes the name to{" "}
+            <code>{story.stages.template.name}</code>. Both sides changed the
+            same line. If you abort, you get <code>{story.aborted.name}</code>{" "}
+            at v3.1.0.
+          </li>
+          <li>
+            Try again. Choose either name or write{" "}
+            <code>{story.resolved.name}</code>. Stage the file and continue.
+          </li>
+          <li>
+            In v3.3.0, the version changes to {story.next.version}. Your chosen
+            name stays.
+          </li>
+        </ol>
+      </details>
+    </div>
+  </section>
+</div>
+<script>
+  import { mountDemo } from "./demo.ts";
+
+  const root = document.querySelector<HTMLElement>(".rehearsal");
+
+  if (root) {
+    mountDemo(root);
+  }
+</script>

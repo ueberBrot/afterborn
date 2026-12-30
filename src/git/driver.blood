@@ -1,0 +1,276 @@
+namespace afterborn
+
+pub struct GitResult { status: u8, bytes: Vec<u8> }
+
+pub fn GitResult.text(r: GitResult) -> str fails { Fault } {
+    std.text.from_utf8(r.bytes) catch { _ => fail problem(5, "UNSUPPORTED_ENCODING", "A Git path or text value is not valid UTF-8.") }
+}
+
+pub fn GitResult.scalar(r: GitResult) -> str fails { Fault } {
+    let text = r.text()?
+    if text.ends_with("\n") { return text[0..text.len()-1].clone() }
+    text
+}
+
+pub fn git_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["LC_ALL=C", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1", "GIT_ATTR_NOSYSTEM=1"]
+    for key in ["PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+        "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+        "GPG_TTY", "GNUPGHOME"] {
+        if std.sys.Env.var(key) is .Some(value) {
+            if key.ends_with("_EMAIL") && value.trim().is_empty() { continue }
+            env.push("$key=$value")
+        }
+    }
+    env
+}
+
+pub fn synthetic_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["GIT_AUTHOR_NAME=Afterborn", "GIT_AUTHOR_EMAIL=afterborn@example.invalid",
+        "GIT_COMMITTER_NAME=Afterborn", "GIT_COMMITTER_EMAIL=afterborn@example.invalid",
+        "GIT_AUTHOR_DATE=2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE=2000-01-01T00:00:00Z"]
+    for entry in git_env() {
+        if !entry.starts_with("GIT_AUTHOR_") && !entry.starts_with("GIT_COMMITTER_") { env.push(entry.clone()) }
+    }
+    env
+}
+
+pub fn interrupted() -> Fault { problem(130, "INTERRUPTED", "Git was interrupted. Check afterborn status before retrying a write.") }
+pub fn git_failed() -> Fault { problem(6, "GIT_FAILED", "Git could not complete the requested operation.") }
+
+priv fn git_unavailable() -> Fault { problem(6, "GIT_UNAVAILABLE", "Unable to run Git or a required helper. Check PATH and executable permissions.") }
+
+pub fn git_exit(exit: std.sys.Exit) -> u8 fails { Fault } {
+    match exit {
+        .Code { code: 130 } | .Signal { number: 2 } | .Signal { number: 15 } => fail interrupted(),
+        .Code { code: 126 } | .Code { code: 127 } => fail git_unavailable(),
+        .Code { code } => code,
+        _ => fail problem(6, "GIT_STOPPED", "Git stopped unexpectedly."),
+    }
+}
+
+pub fn check_cancel(signals: std.sys.SignalWatcher, started: u64)
+    needs { std.sys.Signals, std.sys.Clock } fails { Fault, std.sys.IoError } {
+    if std.tasks.scope_cancelled() || std.sys.Signals.try_recv(signals)?.is_some() { fail interrupted() }
+    if std.sys.Clock.now() - started > 120_000_000_000 { fail problem(6, "GIT_TIMEOUT", "Git exceeded the operation timeout.") }
+}
+
+priv struct GitOutput {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    digest: std.crypto.Sha256 = std.crypto.Sha256.new(),
+    streaming: bool = false,
+}
+
+priv fn GitOutput.receive(mut out: GitOutput, chunk: [u8]) fails { Fault } {
+    if out.streaming {
+        out.digest.update(chunk)
+        return
+    }
+    if out.bytes.len() + chunk.len() > 67_108_864 { fail problem(5, "OUTPUT_LIMIT", "The Git response exceeded the output limit.") }
+    out.bytes.push_bytes(chunk)
+}
+
+priv fn capture(cmd: std.sys.Command, input: [u8], mut output: GitOutput) -> u8
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Fault, std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close()?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    defer child.abort()
+    let started = std.sys.Clock.now()
+    let sent: u64 = 0
+    while sent < input.len() {
+        check_cancel(signals, started)?
+        let end = std.num.min(input.len(), sent+4096)
+        let n = child.write_some(input[sent..end]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                let chunk = std.bytes.Bytes.new()
+                let count = child.read_stdout_within(mut chunk, 2_000_000) catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => {
+                        if child.try_wait()? is .Some(_) { break }
+                        continue
+                    },
+                    _ => ?,
+                }
+                if count == 0 { break }
+                output.receive(chunk.view_of())?
+                continue
+            },
+            std.sys.IoError { kind: .BrokenPipe, .. } => break,
+            _ => { check_cancel(signals, started)?; fail git_failed() },
+        }
+        sent += n
+    }
+    if !input.is_empty() { child.close_stdin() }
+    let eof = false
+    loop {
+        check_cancel(signals, started)?
+        if sent < input.len() && child.try_wait()? is .Some(exit) {
+            let status = git_exit(exit)?
+            if status == 0 { fail git_failed() }
+            return status
+        }
+        if !eof {
+            let chunk = std.bytes.Bytes.new()
+            let n = child.read_stdout_within(mut chunk, 25_000_000) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    if child.try_wait()? is .Some(exit) { let _ = git_exit(exit)? }
+                    continue
+                },
+                _ => ?,
+            }
+            if n > 0 {
+                output.receive(chunk.view_of())?
+                continue
+            }
+            eof = true
+        }
+        let .Some(exit) = child.wait_within(25_000_000)? else { continue }
+        let status = git_exit(exit)?
+        if status == 0 && sent < input.len() { fail git_failed() }
+        return status
+    }
+}
+
+pub fn invoke_git(dir: str, move args: Vec<str>, move env: Vec<str>, input: [u8] = "") -> GitResult
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Fault } {
+    let output = GitOutput {}
+    let status = invoke_into(dir, move args, move env, input, mut output)?
+    GitResult { status, bytes: std.bytes.Bytes.into_vec(move output.bytes) }
+}
+
+pub fn digest_git(dir: str, move args: Vec<str>, move digest: std.crypto.Sha256) -> std.crypto.Sha256
+    needs { std.sys.Host } fails { Fault } {
+    let output = GitOutput { streaming: true, digest: move digest }
+    if invoke_into(dir, move args, repo_env(dir), "", mut output)? != 0 { fail git_failed() }
+    move output.digest
+}
+
+priv fn invoke_into(dir: str, move args: Vec<str>, move env: Vec<str>, input: [u8], mut output: GitOutput) -> u8
+    needs { std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { Fault } {
+    let cmd = std.sys.command("git")
+    let operation: u64 = 0
+    while operation < args.len() {
+        if args[operation] == "-c" { operation += 2 }
+        else if args[operation].starts_with("--attr-source=") { operation += 1 }
+        else { break }
+    }
+    let verb = args.get_cloned(operation) ?? ""
+    if verb != "commit" && verb != "cherry-pick" {
+        env.push("GIT_CONFIG_COUNT=2")
+        env.push("GIT_CONFIG_KEY_0=core.hooksPath")
+        env.push("GIT_CONFIG_VALUE_0=/dev/null")
+        env.push("GIT_CONFIG_KEY_1=core.fsmonitor")
+        env.push("GIT_CONFIG_VALUE_1=false")
+    } else if std.sys.Env.var_non_empty("SSH_AUTH_SOCK") is .Some(socket) {
+        env.push("SSH_AUTH_SOCK=$socket")
+    }
+    if verb == "merge-tree" || verb == "commit-tree" || verb == "fast-import" {
+        let isolated: Vec<str> = []
+        for entry in env {
+            if !entry.starts_with("GIT_CONFIG_GLOBAL=") && !entry.starts_with("GIT_CONFIG_NOSYSTEM=") { isolated.push(entry.clone()) }
+        }
+        isolated.push("GIT_CONFIG_GLOBAL=/dev/null")
+        isolated.push("GIT_CONFIG_NOSYSTEM=1")
+        env = move isolated
+    }
+    cmd.cwd = dir.clone()
+    cmd.args = move args
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 120_000_000_000
+    capture(cmd, input, mut output) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail problem(6, "GIT_TIMEOUT", "Git exceeded the operation timeout."),
+        std.sys.IoError { .. } => fail git_unavailable(),
+        _ => ?,
+    }
+}
+
+pub fn repo_env(dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let env = git_env()
+    if dir != "." && !(std.sys.Fs.exists("$dir/.git") ?? true) &&
+        (std.sys.Fs.exists("$dir/HEAD") ?? false) && (std.sys.Fs.exists("$dir/objects") ?? false) {
+        env.push("GIT_DIR=.")
+    }
+    env
+}
+
+pub fn run_git(dir: str, move args: Vec<str>) -> GitResult
+    needs { std.sys.Host } fails { Fault } {
+    invoke_git(dir, move args, repo_env(dir))?
+}
+
+pub fn git(dir: str, move args: Vec<str>) -> str needs { std.sys.Host } fails { Fault } {
+    let r = run_git(dir, move args)?
+    if r.status != 0 { fail git_failed() }
+    r.scalar()?
+}
+
+priv fn verify_object_commands(dir: str) needs { std.sys.Host } fails { Fault } {
+    let input = "blob\nmark :1\ndata 0\n\nget-mark :1\ndone\n"
+    let write = invoke_git(dir, ["fast-import", "--quiet", "--done"], git_env(), input)?
+    let unsupported_writer = problem(6, "GIT_UNSUPPORTED", "Install Git with working fast-import support for batch writes.")
+    let id = write.scalar() catch { _ => fail unsupported_writer }
+    if write.status != 0 || !git_oid(id) || !blob_matches("", id) { fail unsupported_writer }
+    let read = invoke_git(dir, ["cat-file", "--batch-command", "--buffer"], git_env(), "contents $id\nflush\n")?
+    let unsupported_reader = problem(6, "GIT_UNSUPPORTED", "Install Git with working cat-file --batch-command --buffer support.")
+    let reply = read.text() catch { _ => fail unsupported_reader }
+    if read.status != 0 || reply != "$id blob 0\n\n" { fail unsupported_reader }
+}
+
+pub struct MergeInput { base: str, head: str, change: str }
+
+pub fn merge_trees(dir: str, input: MergeInput, detect_renames: bool = true) -> GitResult needs { std.sys.Host } fails { Fault } {
+    let args: Vec<str> = []
+    if !detect_renames { args.push("-c"); args.push("merge.renames=false") }
+    for arg in ["--attr-source=${input.head}", "merge-tree", "--write-tree", "--messages", "-z",
+        "--merge-base=${input.base}", input.head.clone(), input.change.clone()] { args.push(arg.clone()) }
+    let response = run_git(dir, move args)?
+    if response.status == 129 {
+        fail problem(6, "GIT_UNSUPPORTED", "Install Git with --attr-source and merge-tree --write-tree --merge-base.")
+    }
+    move response
+}
+
+pub fn doctor() -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("afterborn-doctor-")?
+    defer temp.close()?
+    let dir = temp.path()
+    let detected = run_git(dir, ["--version"])?
+    if detected.status != 0 { fail git_unavailable() }
+    let version = detected.scalar() catch { _ => fail git_unavailable() }
+    if !version.starts_with("git version ") { fail git_unavailable() }
+    let _ = git(dir, ["init", "--quiet", "--template="])?
+    let tree = git(dir, ["write-tree"])?
+    let commit = invoke_git(dir, ["commit-tree", tree.clone(), "-m", "probe"], synthetic_env())?
+    if commit.status != 0 { fail git_failed() }
+    let base = commit.scalar()?
+    let probe = merge_trees(dir, MergeInput { base: base.clone(), head: base.clone(), change: base.clone() })?
+    let attributes = run_git(dir, ["check-attr", "--source=$base", "merge", "--", "probe"])?
+    if attributes.status == 129 {
+        fail problem(6, "GIT_UNSUPPORTED", "Install Git with check-attr --source.")
+    }
+    if probe.status != 0 || attributes.status != 0 || tree.is_empty() || !probe.text()?.starts_with("$tree\0") { fail git_failed() }
+    verify_object_commands(dir)?
+    Reply { text: "afterborn $VERSION\n$version\nExplicit merge base, tree attributes and batch objects supported", data: "{\"version\":${quote(VERSION)},\"git\":${quote(version)},\"mergeBase\":true,\"treeAttributes\":true,\"batchObjects\":true}" }
+}
+
+
+pub fn git_input(dir: str, move args: Vec<str>, input: [u8]) -> str needs { std.sys.Host } fails { Fault } {
+    let result = invoke_git(dir, move args, repo_env(dir), input)?
+    if result.status != 0 { fail object_error() }
+    result.scalar()?
+}
+
+pub fn check_identity(repo: str) needs { std.sys.Host } fails { Fault } {
+    let required = problem(6, "GIT_IDENTITY", "Configure a nonempty Git name and email for both author and committer before applying.")
+    for key in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+        let result = run_git(repo, ["-c", "user.useConfigOnly=true", "var", key.clone()])?
+        if result.status != 0 { fail required }
+        let identity = result.scalar()?
+        let left = identity.find("<") catch { _ => fail required }
+        let right = identity.find(">") catch { _ => fail required }
+        if right <= left + 1 || identity[0..left].clone().trim().is_empty() ||
+            identity[left+1..right].clone().trim().is_empty() { fail required }
+    }
+}

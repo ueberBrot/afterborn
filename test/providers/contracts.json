@@ -1,0 +1,139 @@
+[
+  {
+    "provider": "github",
+    "source": "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json",
+    "version": "1.1.4",
+    "operation": "search/repos",
+    "path": "/search/repositories",
+    "collection": "items",
+    "query": {
+      "q": "string",
+      "per_page": "integer",
+      "page": "integer"
+    },
+    "fields": {
+      "full_name": "string",
+      "clone_url": "string"
+    },
+    "metadata": {
+      "total_count": "integer",
+      "incomplete_results": "boolean"
+    }
+  },
+  {
+    "provider": "gitlab",
+    "source": "https://gitlab.com/gitlab-org/gitlab/-/raw/master/doc/api/openapi/openapi_v3.yaml",
+    "version": "19.8",
+    "operation": "getApiV4Projects",
+    "path": "/api/v4/projects",
+    "collection": "",
+    "query": {
+      "search": "string",
+      "per_page": "integer",
+      "page": "integer"
+    },
+    "fields": {
+      "path_with_namespace": "string",
+      "http_url_to_repo": "string"
+    },
+    "metadata": {}
+  },
+  {
+    "provider": "gitea",
+    "source": "https://demo.gitea.com/swagger.v1.json",
+    "version": "29.0.0+dev-841-gc2c8bb531e",
+    "operation": "repoSearch",
+    "path": "/repos/search",
+    "collection": "data",
+    "query": {
+      "q": "string",
+      "page": "integer",
+      "limit": "integer"
+    },
+    "fields": {
+      "full_name": "string",
+      "clone_url": "string"
+    },
+    "metadata": {
+      "ok": "boolean"
+    }
+  },
+  {
+    "provider": "forgejo",
+    "source": "https://codeberg.org/swagger.v1.json",
+    "version": "17.0.0-179-813be22+gitea-1.22.0",
+    "operation": "repoSearch",
+    "path": "/repos/search",
+    "collection": "data",
+    "query": {
+      "q": "string",
+      "page": "integer",
+      "limit": "integer"
+    },
+    "fields": {
+      "full_name": "string",
+      "clone_url": "string"
+    },
+    "metadata": {
+      "ok": "boolean"
+    }
+  },
+  {
+    "provider": "bitbucket",
+    "source": "https://api.bitbucket.org/swagger.json",
+    "version": "2.0",
+    "operation": "GET",
+    "path": "/repositories/{workspace}",
+    "collection": "values",
+    "query": {
+      "q": "string"
+    },
+    "fields": {
+      "full_name": "string",
+      "links.clone[].name": "string",
+      "links.clone[].href": "string"
+    },
+    "metadata": {
+      "next": "string"
+    }
+  },
+  {
+    "provider": "bitbucket-dc",
+    "source": "https://developer.atlassian.com/server/bitbucket/10.2.swagger.v3.json",
+    "version": "10.2",
+    "operation": "getRepositories_1",
+    "path": "/api/latest/repos",
+    "collection": "values",
+    "query": {
+      "name": "string",
+      "limit": "number",
+      "start": "number"
+    },
+    "fields": {
+      "slug": "string",
+      "project.key": "string",
+      "links": "object"
+    },
+    "metadata": {
+      "isLastPage": "boolean",
+      "nextPageStart": "integer"
+    }
+  },
+  {
+    "provider": "azure",
+    "source": "https://raw.githubusercontent.com/MicrosoftDocs/vsts-rest-api-specs/master/specification/git/7.1/git.json",
+    "version": "7.1",
+    "operation": "Repositories_List",
+    "path": "/{organization}/{project}/_apis/git/repositories",
+    "collection": "",
+    "query": {
+      "api-version": "string"
+    },
+    "fields": {
+      "project.name": "string",
+      "name": "string",
+      "remoteUrl": "string"
+    },
+    "metadata": {}
+  }
+]

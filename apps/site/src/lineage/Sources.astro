@@ -1,0 +1,265 @@
+---
+import Command from "../components/Command.astro";
+import { docs } from "../links.ts";
+import { ci } from "../story.json";
+import { phases } from "./history.ts";
+---
+
+<section class="wrap story sources" id="layers">
+  <div>
+    <h2>Update just the pipeline.</h2>
+    <p>
+      The service and its CI job come from separate repositories. The job needs
+      a longer timeout. You can give it ten minutes and keep the service at{" "}
+      {phases.next.release}.
+    </p>
+    <Command
+      text="afterborn plan --source ci"
+      label="Copy the CI preview command"
+    />
+    <a class="line-link" href={docs("layers") + "#example-manifest"}>
+      See the two sources
+    </a>
+    <a class="line-link" href={docs("ownership")}>
+      Set file ownership
+    </a>
+  </div>
+  <fieldset class="pins">
+    <legend class="visually-hidden">
+      Compare the project and the proposed CI update
+    </legend>
+    <input
+      class="visually-hidden"
+      type="radio"
+      name="source-state"
+      id="current"
+      aria-describedby="current-info"
+    />
+    <label for="current">Current project</label>
+    <input
+      class="visually-hidden"
+      type="radio"
+      name="source-state"
+      id="proposed"
+      aria-describedby="proposed-info"
+      checked
+    />
+    <label for="proposed">CI preview</label>
+    <div class="track" aria-hidden="true">
+      <svg
+        viewBox="0 0 94 194"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+      >
+        <path d="M14 96 C50 96 26 45 73 45M14 96C50 96 26 149 73 149" />
+        <path d="M34 82C47 79 48 67 47 64M34 111C47 116 48 126 47 130M32 87C30 75 23 73 22 66Q38 70 32 87ZM32 106C30 118 23 120 22 127Q38 123 32 106Z" />
+        <circle cx="12" cy="96" r="6" fill="var(--night)" />
+        <path d="m74 35 10 10-10 10-10-10z" fill="var(--night)" />
+        <circle cx="74" cy="45" r="3" fill="currentColor" stroke="none" />
+        <g class="ink">
+          <path
+            class="cut"
+            d="M18 96 C50 96 26 149 73 149"
+            pathLength="1"
+            stroke-width="2.5"
+          />
+          <circle cx="74" cy="149" r="9" fill="var(--night)" />
+          <circle cx="74" cy="149" r="3.6" fill="currentColor" stroke="none" />
+        </g>
+      </svg>
+      <div class="app pin">
+        <code>app</code>
+        <span>{phases.next.release}</span>
+        <span>service.conf</span>
+      </div>
+      <div class="ci pin">
+        <code>ci</code>
+        <span class="now">{ci.before} min</span>
+        <span class="preview">{ci.after} min</span>
+        <span>{ci.paths[0]}</span>
+      </div>
+    </div>
+    <p id="current-info" class="now">
+      The job can run for {ci.before} minutes. The service is at{" "}
+      {phases.next.release}.
+    </p>
+    <p id="proposed-info" class="preview">
+      The timeout doubles. Only <code>{ci.paths[0]}</code> and{" "}
+      <code>{ci.paths[1]}</code> would change.
+    </p>
+  </fieldset>
+</section>
+<style>
+  .story.sources {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .sources > div {
+    grid-column: 2;
+    grid-row: 1;
+    margin-inline: auto;
+  }
+  .sources :global(.command) {
+    margin-top: 1.5rem;
+  }
+  .line-link {
+    margin-top: 0.7rem;
+    margin-right: 1.3rem;
+    color: var(--amber);
+  }
+  fieldset {
+    border: 0;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.2rem 0;
+    padding: 0;
+    margin: 0;
+  }
+  label {
+    padding: 0.7rem 0.2rem;
+    min-height: 3rem;
+    text-align: center;
+    cursor: pointer;
+    color: var(--muted);
+    border-bottom: 1px solid var(--edge);
+    font-weight: 550;
+  }
+  :checked + label {
+    color: var(--ink);
+    border-bottom: 2px solid var(--amber);
+    padding-bottom: calc(0.7rem - 1px);
+  }
+  :focus-visible + label {
+    outline: 2px solid var(--amber);
+    outline-offset: -2px;
+  }
+  :is(.track, p) {
+    grid-column: 1/-1;
+  }
+  .pins p {
+    border-top: 1px solid var(--edge);
+    padding-top: 1.2rem;
+    margin: 0;
+    min-height: 5.4rem;
+    font-size: 1.085rem;
+  }
+  .track {
+    display: grid;
+    grid-template-columns: clamp(3.5rem, 8.2vw, 6rem) 1fr;
+    align-items: center;
+    gap: 0 0.8rem;
+  }
+  svg {
+    color: var(--amber);
+    grid-row: 1/3;
+    width: 100%;
+    height: 12rem;
+  }
+  .pin {
+    min-height: 6.5rem;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-content: center;
+    gap: 0.18rem 0.4rem;
+    font: 450 1.12rem/1.5 var(--mono);
+    color: var(--ink);
+  }
+  .pin code {
+    font: inherit;
+  }
+  .pin span:last-child {
+    color: var(--muted);
+    grid-column: 1/-1;
+    font-size: 0.92rem;
+  }
+  .app {
+    border-bottom: 1px dashed var(--edge);
+  }
+  #current:checked ~ .preview,
+  #current:checked ~ .track .preview,
+  #proposed:checked ~ .now,
+  #proposed:checked ~ .track .now {
+    display: none;
+  }
+  #proposed:checked ~ .track .ci code {
+    text-decoration: underline var(--rose) 2px;
+    text-underline-offset: 0.22em;
+  }
+  #proposed:checked ~ .track :is(.preview, .ink) {
+    color: var(--rose);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    #proposed:checked:not(:focus-visible) ~ .track .cut {
+      stroke-dasharray: 1;
+      animation: draw 270ms var(--ease-out) both;
+    }
+    @keyframes draw {
+      from {
+        stroke-dashoffset: 1;
+      }
+    }
+  }
+  @media (hover: hover) and (pointer: fine) {
+    label:hover {
+      color: var(--ink);
+    }
+  }
+  @media (width < 50rem) {
+    .story.sources {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .sources > div {
+      grid-column: 1;
+      max-width: 100%;
+      margin: 0;
+    }
+    .track {
+      grid-template-columns: 4.8rem 1fr;
+    }
+    .pins p {
+      min-height: 6.3rem;
+    }
+  }
+  @media (width < 26rem) {
+    label {
+      font-size: 1rem;
+    }
+    .pin {
+      font-size: 1.02rem;
+    }
+    .track {
+      grid-template-columns: 3.6rem 1fr;
+    }
+  }
+  @container front (width < 20rem) {
+    .pins {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0.4rem;
+    }
+    .track {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .track svg {
+      display: none;
+    }
+    .pin {
+      grid-template-columns: minmax(0, 1fr);
+      padding-block: 0.7rem;
+    }
+  }
+  @media (forced-colors: active) {
+    :checked + label {
+      border-bottom: 3px solid Highlight;
+    }
+    :focus-visible + label {
+      outline-color: Highlight;
+    }
+    svg {
+      color: CanvasText;
+    }
+    #proposed:checked ~ .track .ink {
+      color: Highlight;
+    }
+  }
+</style>

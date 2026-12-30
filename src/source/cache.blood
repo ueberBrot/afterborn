@@ -1,0 +1,255 @@
+namespace afterborn
+
+pub fn private_cache() -> Fault {
+    problem(5, "CACHE_ACCESS", "Choose a private cache directory with owner-only access using AFTERBORN_CACHE_DIR.")
+}
+
+pub fn cache_miss() -> Fault {
+    problem(6, "OFFLINE_MISS", "This Git identity has no verified cached copy. Fetch once online or supply the exact source offline.")
+}
+
+pub fn private_dir(path: str) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let created = try std.sys.Fs.create_dir_mode(path, 448)
+    if created.is_ok() { return }
+    let .Some(info) = optional_stat(path)? else { fail private_cache() }
+    if info.kind != .Dir || (info.mode & 63) != 0 { fail private_cache() }
+}
+
+priv fn raw_cache_home() -> str needs { std.sys.Env } fails { Fault } {
+    if std.sys.Env.var_non_empty("AFTERBORN_CACHE_DIR") is .Some(path) {
+        if !path.starts_with("/") || path == "/" { fail private_cache() }
+        return path
+    }
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(path) && path.starts_with("/") { return "$path/afterborn" }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail private_cache() }
+    if !home.starts_with("/") { fail private_cache() }
+    if std.os.target() is .Linux { "$home/.cache/afterborn" } else { "$home/Library/Caches/afterborn" }
+}
+
+pub fn cache_home() -> str needs { std.sys.Env } fails { Fault } {
+    let path = raw_cache_home()?
+    if path.split("/").contains("..") || std.path.normalize(path) == "/" { fail private_cache() }
+    std.path.normalize(path)
+}
+
+priv fn cache_location(root: str, folder: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let path = cache_home()?
+    let ancestor = std.path.normalize(path)
+    let rest = ""
+    while optional_stat(ancestor)?.is_none() {
+        let name = std.path.file_name(ancestor) catch { _ => fail private_cache() }
+        rest = "/$name$rest"
+        ancestor = std.path.parent(ancestor) catch { _ => fail private_cache() }
+    }
+    let physical = "${std.sys.Fs.resolve(ancestor)?}$rest"
+    let target = filename_key(root)?
+    for candidate in [std.path.normalize(path), std.path.normalize(physical)] {
+        let location = filename_key(candidate)?
+        let suffixed = filename_key(std.path.join(location, folder))?
+        if location == target || location.starts_with("$target/") ||
+            suffixed == target || suffixed.starts_with("$target/") || target.starts_with("$suffixed/") { fail private_cache() }
+    }
+    std.path.normalize(path)
+}
+
+pub fn cache_folder(name: str, root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let path = cache_location(root, name)?
+    let parent = std.path.parent(path) catch { _ => fail private_cache() }
+    std.sys.Fs.make_dir_all(parent)?
+    private_dir(path)?
+    let folder = "${std.sys.Fs.resolve(path)?}/$name"
+    private_dir(folder)?
+    folder
+}
+
+priv fn partition(repo: str, socket: str) -> str needs { std.sys.Env } {
+    let key = "afterborn-cache-v1\0$repo\0"
+    for name in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] {
+        let value = std.sys.Env.var(name) ?? ""
+        key.push("$name=$value\0")
+    }
+    let context = std.sys.Env.var("AFTERBORN_GIT_CONTEXT") ?? ""
+    key.push("SSH_AUTH_SOCK=$socket\0AFTERBORN_GIT_CONTEXT=$context\0")
+    std.enc.hex_str(std.crypto.sha256(key))
+}
+
+pub fn legacy_partition(repo: str) -> str needs { std.sys.Env } {
+    partition(repo, std.sys.Env.var("SSH_AUTH_SOCK") ?? "")
+}
+
+pub fn cache_partition(repo: str, local: bool = false) -> str needs { std.sys.Env } {
+    let stable = local || std.sys.Env.var_non_empty("AFTERBORN_GIT_CONTEXT").is_some()
+    if stable { partition(repo, "") } else { legacy_partition(repo) }
+}
+
+priv fn fetch_env(protocol: str) -> Vec<str> needs { std.sys.Env } {
+    let env = git_env()
+    env.push("GIT_ALLOW_PROTOCOL=$protocol")
+    env.push("GIT_SSH_COMMAND=ssh -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=15")
+    env.push("GIT_SSH_VARIANT=ssh")
+    env.push("SSH_ASKPASS_REQUIRE=never")
+    env.push("GCM_INTERACTIVE=Never")
+    for name in ["SSH_AUTH_SOCK", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    env
+}
+
+priv fn current_generation(entry: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let pointer = "$entry/current"
+    if optional_stat(pointer)?.is_none() { return "" }
+    let name = read_text(pointer)?
+    if name.len() != 32 || !good_id(name) || name.starts_with("-") { fail private_cache() }
+    let dir = "$entry/$name"
+    let .Some(stat) = optional_stat(dir)? else { return "" }
+    if stat.kind != .Dir || (stat.mode & 63) != 0 { fail private_cache() }
+    let repo = "$dir/repository"
+    for directory in [repo.clone(), "$repo/objects"] {
+        let .Some(info) = optional_stat(directory)? else { fail private_cache() }
+        if info.kind != .Dir { fail private_cache() }
+    }
+    let .Some(head) = optional_stat("$repo/HEAD")? else { fail private_cache() }
+    if head.kind != .File || optional_stat("$repo/.git")?.is_some() { fail private_cache() }
+    for child in ["info", "pack"] {
+        if optional_stat("$repo/objects/$child")? is .Some(node) && node.kind != .Dir { fail private_cache() }
+    }
+    for file in ["commondir", "objects/info/alternates", "objects/info/http-alternates"] {
+        if optional_stat("$repo/$file")?.is_some() { fail private_cache() }
+    }
+    repo
+}
+
+pub struct SourceAccess {
+    inputs: Map<str, str> = Map.new(),
+    remotes: Vec<str> = [],
+}
+
+pub linear struct SourceLease {
+    dir: str,
+    location: str = "",
+    guard: Option<std.sys.Fs.Lock>,
+}
+
+pub fn SourceLease.release(move lease: SourceLease) needs { std.sys.Fs } {
+    let SourceLease { dir: _, location: _, guard } = move lease
+    if move guard is .Some(lock) { lock.release() }
+}
+
+priv fn borrow_generation(repo: str) -> SourceLease needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let dir = std.path.parent(repo) catch { _ => fail private_cache() }
+    let .Some(lock) = std.sys.Fs.try_lock_path("$dir/reader", .Shared)? else { fail private_cache() }
+    SourceLease { dir: repo.clone(), guard: .Some(move lock) }
+}
+
+priv fn reclaim(entry: str, active: str) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let report = CacheReport { mode: "automatic" }
+    scan_generations(entry, active, mut report)?
+}
+
+priv fn same_refs(a: str, b: str) -> bool needs { std.sys.Host } fails { Fault } {
+    for args in [["for-each-ref", "--format=%(refname) %(objectname) %(symref)"], ["rev-parse", "HEAD"]] {
+        let left = run_git(a, [args[0].clone(), args[1].clone()])?
+        let right = run_git(b, [args[0].clone(), args[1].clone()])?
+        if left.status != 0 || right.status != 0 || left.bytes != right.bytes { return false }
+    }
+    let first = run_git(a, ["symbolic-ref", "-q", "HEAD"])?
+    let second = run_git(b, ["symbolic-ref", "-q", "HEAD"])?
+    first.status == second.status && first.bytes == second.bytes
+}
+
+pub fn SourceLease.verify(lease: SourceLease) needs { std.sys.Fs } fails { Fault } {
+    if !lease.location.is_empty() {
+        let current = std.sys.Fs.lstat(lease.dir) catch { _ => fail outside_scope() }
+        if current.kind != .Dir || identity(current) != lease.location ||
+            (std.sys.Fs.resolve(lease.dir) ?? "") != lease.dir { fail outside_scope() }
+    }
+}
+
+pub fn source_root(dir: str) -> Option<str> needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if !is_git_root(dir)? { return .None }
+    let kind = run_git(dir, ["rev-parse", "--is-bare-repository"])?
+    if kind.status != 0 { return .None }
+    let flag = if kind.scalar()? == "true" { "--absolute-git-dir" } else { "--show-toplevel" }
+    let root = run_git(dir, ["rev-parse", flag])?
+    if root.status != 0 { return .None }
+    let canonical = root.scalar()?
+    if canonical != dir {
+        if !canonical.starts_with("/") { return .None }
+        let .Some(actual) = optional_stat(canonical)? else { return .None }
+        if actual.kind != .Dir || identity(actual) != identity(std.sys.Fs.lstat(dir)?) { return .None }
+    }
+    .Some(move canonical)
+}
+
+pub fn repository(root: str, source: Source, offline: bool, access: Option<SourceAccess> = .None) -> SourceLease
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let protocol = transport(source.repo)?
+    if protocol.is_empty() {
+        let dir = local_repo(root, source)?
+        if access is .Some(grants) {
+            let .Some(location) = grants.inputs.lookup(dir) else { fail outside_scope() }
+            let info = std.sys.Fs.lstat(dir) catch { _ => fail outside_scope() }
+            if info.kind != .Dir || identity(info) != location || (std.sys.Fs.resolve(dir) ?? "") != dir ||
+                source.kind == "git" && source_root(dir)?.is_none() { fail outside_scope() }
+            return SourceLease { dir: move dir, location: location.clone(), guard: .None }
+        }
+        if source.kind == "git" && source_root(dir)?.is_none() {
+            fail problem(6, "SOURCE_UNAVAILABLE", "Restore the Git repository at the selected source path. A subdirectory of another repository cannot replace it.")
+        }
+        return SourceLease { dir: move dir, guard: .None }
+    }
+    if access is .Some(grants) && !offline && !grants.remotes.contains(source.repo) { fail outside_scope() }
+    let base = cache_folder("git-v1", root)?
+    let entry = "$base/${cache_partition(source.repo)}"
+    if offline && (!cache_dir(entry)? || optional_stat("$entry/current")?.is_none()) {
+        let legacy = "$base/${legacy_partition(source.repo)}"
+        if legacy != entry && cache_dir(legacy)? { entry = move legacy }
+    }
+    private_dir(entry)?
+    let .Some(lease) = std.sys.Fs.try_lock_path("$entry/lock")? else {
+        fail problem(5, "CACHE_BUSY", "Another process is refreshing this source. Retry once it completes.")
+    }
+    defer lease.release()
+    let prior = current_generation(entry)?
+    if offline {
+        if prior.is_empty() { fail cache_miss() }
+        return borrow_generation(prior)?
+    }
+    let uid = random_id()?
+    let temp = "$entry/.incoming-$uid"
+    std.sys.Fs.create_dir_mode(temp, 448)?
+    let published = false
+    defer { if !published { let _ = try std.sys.Fs.remove_tree(temp) } }
+    let args: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "credential.interactive=false",
+        "-c", "transfer.fsckObjects=true", "-c", "http.followRedirects=false",
+        "clone", "--bare", "--origin=origin", "--template=", "--no-local", "--no-recurse-submodules", "--quiet"]
+    if !prior.is_empty() {
+        args.push("--reference-if-able")
+        args.push(prior.clone())
+        args.push("--dissociate")
+    }
+    args.push("--")
+    args.push(source.repo.clone())
+    args.push("repository")
+    let transfer = invoke_git(temp, move args, fetch_env(protocol))?
+    if transfer.status != 0 {
+        fail problem(6, "REMOTE_UNAVAILABLE", "Git could not read the remote. Check the URL, access, SSH host key or HTTPS trust and credential helper.")
+    }
+    let repo = "$temp/repository"
+    let _ = git(repo, ["config", "--local", "--unset-all", "remote.origin.url"])?
+    let _ = git(repo, ["fsck", "--connectivity-only", "--no-dangling", "--no-progress"])?
+    if !prior.is_empty() && same_refs(prior, repo)? {
+        let name = read_text("$entry/current")?
+        reclaim(entry, name)?
+        std.sys.Fs.remove_tree(temp)?
+        published = true
+        return borrow_generation(prior)?
+    }
+    write_new("$temp/generation", uid, 384)?
+    std.sys.Fs.rename(temp, "$entry/$uid")?
+    published = true
+    std.sys.Fs.write_atomic("$entry/current", uid)?
+    reclaim(entry, uid)?
+    borrow_generation("$entry/$uid/repository")?
+}

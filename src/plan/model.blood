@@ -1,0 +1,198 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct Action {
+    path: str,
+    kind: str,
+    owners: Vec<str>,
+    strategy: str,
+    local: str,
+    upstream: str,
+    outcome: str,
+    reason: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Plan {
+    @std.Json(omit_empty) tasks: Vec<TaskReview> = [],
+    @std.Json(omit_empty) drift: Vec<Drift> = [],
+    @std.Json(omit_empty) decisions: Vec<Decision> = [],
+    @std.Json(omit_empty) owners: Vec<Ownership> = [],
+    schema_version: u64 = 1,
+    plan_id: str = "",
+    project: str,
+    branch: str,
+    base_head: str,
+    input_lock: str,
+    selected_sources: Vec<str>,
+    sources: Vec<Pin>,
+    revisions: Vec<RevisionChange>,
+    actions: Vec<Action>,
+    conflicts: Vec<str>,
+    stages: Vec<Stage>,
+    reviewed_entries: str,
+    proposed_lock: str,
+    expected_tree: str,
+    changed: bool,
+    git_version: str,
+}
+
+pub struct Application {
+    preserve: Vec<Drift> = [],
+    prune: Vec<Record> = [],
+    decisions: Vec<Decision> = [],
+}
+
+pub struct Preview {
+    policy: Application = Application {},
+    plan: Plan,
+    effects: Map<str, str> = Map.new(),
+    pristine: str,
+    merged: str,
+    change: str,
+    files: Vec<str>,
+}
+
+pub fn Plan.summary(plan: Plan, effects: Map<str, str>) -> str {
+    let s = if needs_preparation(plan.tasks) { "Preparation required before the final file preview" }
+        else if plan.changed { "Proposed update" } else { "Already up to date" }
+    for row in plan.tasks { s.push("\n  ${row.describe()}") }
+    for pin in plan.sources {
+        s.push("\n  ${pin.source.id}  ${quote(pin.label)}  ${pin.revision}")
+    }
+    if has_prepared(plan.tasks) { s.push("\n  review  ${plan.plan_id}") }
+    for row in plan.drift { s.push("\n  preserve  ${quote(row.path)} (${row.local})") }
+    for choice in plan.decisions { s.push("\n  reviewed choice  ${quote(choice.path)} (${choice.choice})") }
+    for revision in plan.revisions {
+        for step in revision.migrations {
+            s.push("\n  migrate  ${revision.id}  ${step.at}  ${step.id}  ${step.kind}  ${quote(step.from)} → ${quote(step.to)}")
+        }
+        if revision.review { s.push("\n  review  ${revision.id}  ${revision.kind} — save and inspect the plan before applying") }
+    }
+    for action in plan.actions {
+        let detail = if action.outcome == "conflict" { action.reason.clone() } else { action.kind.clone() }
+        if action.kind != "metadata" && action.outcome != "conflict" {
+            let effect = effects.lookup(action.path) ?? "unchanged"
+            if action.kind == "delete" && effect != "delete" {
+                detail = if effect == "unchanged" { "remove from inventory, leave checkout unchanged" }
+                    else { "remove from inventory, $effect file" }
+            } else if effect != "unchanged" && effect != action.kind {
+                detail = "${action.kind} in inventory, $effect file"
+            }
+        }
+        s.push("\n  ${action.outcome}  ${quote(action.path)}  ($detail)")
+    }
+    if !plan.conflicts.is_empty() { s.push("\nConflicts predicted. To resolve them in Git run update --allow-conflicts.") }
+    s
+}
+
+pub fn Plan.requires_output_review(plan: Plan) -> bool {
+    for row in plan.tasks {
+        if row.state == "prepared" && plan.selected_sources.contains(row.source) { return true }
+    }
+    false
+}
+
+pub fn Request.check_review(q: Request, id: str) fails { Fault } {
+    if q.has("--review") && q.value("--review") != id { fail stale() }
+}
+
+pub fn Preview.reply(preview: Preview, guide: str = "") -> Reply {
+    let plan = preview.plan
+    let conflict = !plan.conflicts.is_empty()
+    let approval = needs_preparation(plan.tasks) || plan.requires_output_review()
+    let topic = if !guide.is_empty() && approval { "tasks" } else { guide.clone() }
+    Reply { preview_guide: move topic, text: plan.summary(preview.effects), data: std.json.encode(plan), status: if conflict { 4 } else { 0 },
+        state: if conflict { "would_conflict" } else { "ok" } }
+}
+
+pub fn previous(pins: Vec<Pin>, id: str) -> Option<Pin> {
+    for pin in pins { if pin.source.id == id { return .Some(pin.clone()) } }
+    .None
+}
+
+pub fn unique_selection(ids: Vec<str>) -> bool {
+    let selected: Set<str> = Set.new()
+    for id in ids { if !selected.insert(id.clone()) { return false } }
+    true
+}
+
+test "a source selection cannot repeat even in a plan saved by an older client" {
+    assert unique_selection([])
+    verify.property(seed: 2166, trials: 160) { mut t =>
+        let count = t.pick(24) + 1
+        let base = t.pick(1000)
+        let items = ["layer-${base+i}" for i in 0..count]
+        if !unique_selection(items) { return false }
+        let repeated = items[t.pick(count)].clone()
+        items.push(move repeated)
+        !unique_selection(items)
+    }
+}
+
+pub fn saved(q: Request, p: Project, ws: Workspace) -> Option<Plan>
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if !q.has("--plan") { return .None }
+    let text = read_text(q.value("--plan"))?
+    let plan = std.json.decode<Plan>(text) catch { _ => fail stale() }
+    if !git_oid(plan.plan_id) || plan.schema_version != 1 || plan.base_head != p.head || plan.branch != ws.branch ||
+        !unique_selection(plan.selected_sources) {
+        fail stale()
+    }
+    q.check_review(plan.plan_id)?
+    let path = "${receipt_dir(p)?}/${plan.plan_id}"
+    let .Some(receipt) = optional_stat(path)? else { fail stale() }
+    let now = std.sys.Clock.wall().ns
+    if receipt.modified.ns > now || receipt.modified.ns < now - 604_800_000_000_000 || read_text(path)? != text { fail stale() }
+    .Some(move plan)
+}
+
+pub fn save_plan(q: Request, p: Project, ws: Workspace, plan: Plan)
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let file = external_output(q.value("--save"), p, ws)?
+    let text = "${std.json.encode_pretty(plan)}\n"
+    check_control_size(text.len())?
+    if optional_stat(file)?.is_some() {
+        if read_text(file)? != text { fail problem(5, "PLAN_EXISTS", "Choose a new plan file. The existing file contains different data.") }
+    } else { write_new(file, text, 384)? }
+    let receipts = receipt_dir(p)?
+    std.sys.Fs.write_atomic("$receipts/${plan.plan_id}", text)?
+}
+
+priv fn receipt_dir(p: Project) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    cache_folder("reviews-v1", p.root)?
+}
+
+pub fn external_output(value: str, p: Project, ws: Workspace) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let file = absolute(value)?
+    let parent = std.path.parent(file) catch { _ => fail unsafe_path() }
+    let name = std.path.file_name(file) catch { _ => fail unsafe_path() }
+    relative_path(name)?
+    let base = std.sys.Fs.resolve(parent)?
+    for protected_dir in [p.root.clone(), ws.common.clone(), ws.admin.clone()] {
+        let root = filename_key(protected_dir)?
+        let key = filename_key(base)?
+        if key == root || key.starts_with("$root/") { fail usage("Save the file outside the project and Git directories.") }
+    }
+    std.path.join(base, name)
+}
+
+pub fn export_upstream(store: str, q: Request, p: Project, ws: Workspace, preview: Preview)
+    -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let path = q.word(0)
+    managed_path(path)?
+    if !preview.files.contains(path) { fail usage("Select an upstream file from the reviewed plan.") }
+    let dest = external_output(q.value("--output"), p, ws)?
+    if optional_stat(dest)?.is_some() { fail problem(5, "EXPORT_EXISTS", "Choose a new output file outside the checkout.") }
+    for row in tree_records(store, preview.pristine)? {
+        if row.path != path { continue }
+        if row.mode == "120000" { fail usage("Select an ordinary file for export.") }
+        let data = run_git(store, ["cat-file", "blob", row.blob.clone()])?
+        if data.status != 0 || !blob_matches(data.bytes, row.blob) { fail base_unavailable() }
+        write_new(dest, data.bytes, 384)?
+        return Reply { text: "Exported ${quote(path)} to ${quote(dest)}",
+            data: "{\"planId\":${quote(preview.plan.plan_id)},\"path\":${quote(path)},\"blob\":${quote(row.blob)},\"bytes\":${data.bytes.len()}}" }
+    }
+    fail usage("The selected path has no incoming blob. Check for an upstream deletion.")
+}

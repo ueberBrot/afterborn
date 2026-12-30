@@ -1,0 +1,108 @@
+namespace afterborn
+
+pub struct McpHost {
+    root: str,
+    location: str,
+    access: SourceAccess = SourceAccess {},
+    online: bool = false,
+    grant: str = "",
+    approved: str = "",
+    evidence: str = "",
+    plan_file: str = "",
+    conflicts: bool = false,
+}
+
+pub fn approval_required() -> Fault {
+    problem(5, "MCP_APPROVAL", "This session has no matching approval for the requested operation and current state.")
+}
+
+pub fn outside_scope() -> Fault {
+    problem(5, "MCP_SCOPE", "This request exceeds the workspace or source locations selected by the host.")
+}
+
+pub fn recovery_scope(p: Project, ws: Workspace, op: Pending, continuing: bool) -> str
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let evidence = "${p.head}\0${ws.branch}\0${std.json.encode(op)}\0${observed_state(p, op)?}\0${marker(p)?}"
+    if continuing && !unmerged(p)?.is_empty() { fail approval_required() }
+    let tree = if continuing { git(p.root, ["write-tree"])? } else { "" }
+    "${std.enc.hex_str(std.crypto.sha256(evidence))}:$tree"
+}
+
+pub fn mcp_host(q: Request) -> McpHost needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let base = if q.has("--root") { q.value("--root") } else { "." }
+    let root = std.sys.Fs.resolve(base) catch { _ => fail outside_scope() }
+    let stat = std.sys.Fs.lstat(root)?
+    if stat.kind != .Dir || root == "/" { fail outside_scope() }
+    let host = McpHost { root: root.clone(), location: identity(stat), online: q.has("--allow-remote"),
+        conflicts: q.has("--allow-conflicts") }
+    for name in q.all("--allow-source") {
+        let dir = std.sys.Fs.resolve(name) catch { _ => fail outside_scope() }
+        if dir == "/" || std.sys.Fs.lstat(dir)?.kind != .Dir { fail outside_scope() }
+        host.access.inputs.insert(dir.clone(), identity(std.sys.Fs.lstat(dir)?))
+    }
+    for flag in ["--approve-plan", "--approve-continue", "--approve-abort"] {
+        if !q.has(flag) { continue }
+        if !host.grant.is_empty() { fail usage("Grant one reviewed MCP operation per session.") }
+        host.grant = if flag == "--approve-plan" { "apply_plan" }
+            else if flag == "--approve-continue" { "continue_update" } else { "abort_update" }
+        host.approved = q.value(flag)
+    }
+    if host.conflicts && host.grant != "apply_plan" { fail usage("Use --allow-conflicts only with --approve-plan FILE.") }
+    if host.grant.is_empty() && !host.online { return host }
+    let p = open_project(true, root)?
+    let ws = workspace(p)?
+    if host.online {
+        for pin in p.lock.sources {
+            if !transport(pin.source.repo)?.is_empty() { host.access.remotes.push(pin.source.repo.clone()) }
+        }
+    }
+    if host.grant == "apply_plan" {
+        let file = host.approved.clone()
+        let review = parse(["update", "--plan", file.clone(), "--agent"])?
+        let .Some(plan) = saved(review, p, ws)? else { fail approval_required() }
+        if !plan.conflicts.is_empty() && !host.conflicts { fail approval_required() }
+        host.approved = plan.plan_id.clone()
+        host.plan_file = move file
+    } else if !host.grant.is_empty() {
+        let op = pending(ws)?
+        if op.id != host.approved { fail approval_required() }
+        host.evidence = recovery_scope(p, ws, op, host.grant == "continue_update")?
+    }
+    host
+}
+
+pub fn McpHost.execute(host: McpHost, q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if std.sys.Fs.resolve(host.root)? != host.root || identity(std.sys.Fs.lstat(host.root)?) != host.location { fail outside_scope() }
+    let recovering = q.has("--continue") || q.has("--abort")
+    let p = open_project(recovering || q.command == "status", host.root)?
+    if q.command == "status" {
+        let ws = workspace(p)?
+        if p.accepted.is_empty() && optional_stat(ws.journal())?.is_none() { fail no_project_base() }
+        return operation_reply(p, ws)?
+    }
+    if q.command == "list" || q.command == "explain" { return describe(p, q)? }
+    if recovering {
+        if host.evidence.is_empty() || (if q.has("--continue") { "continue_update" } else { "abort_update" }) != host.grant {
+            fail approval_required()
+        }
+        return recover_project(p, q, host.evidence)?
+    }
+    p.access = .Some(host.access.clone())
+    if q.command == "check" { return describe(p, q)? }
+    if q.command == "outdated" { return freshness(p, q)? }
+    let reviewing = q.command == "plan" || q.command == "diff" || q.command == "propose"
+    if reviewing {
+        if q.has("--yes") || q.has("--save") || q.has("--plan") { fail approval_required() }
+    } else if q.command != "update" || host.grant != "apply_plan" || q.value("--plan") != host.plan_file {
+        fail approval_required()
+    }
+    let ws = workspace(p)?
+    let scratch = std.r#test.TempDir.with_prefix("afterborn-mcp-")?
+    defer scratch.close()?
+    let store = scratch.path()
+    let preview = propose(store, q, p, ws)?
+    if !reviewing && (preview.plan.plan_id != host.approved || (!preview.plan.conflicts.is_empty() && !host.conflicts)) {
+        fail approval_required()
+    }
+    proposal_reply(q, p, ws, store, preview)?
+}

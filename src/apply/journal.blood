@@ -1,0 +1,264 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct Pending {
+    id: str,
+    branch: str,
+    before: str,
+    reviewed: str,
+    change: str,
+    target_lock: str,
+    result_tree: str,
+    paths: Vec<str>,
+    conflicts: Vec<str>,
+    observed: str = "",
+    format: u64 = 0,
+    cli_resolution: bool = false,
+    resolution_commit: str = "",
+}
+
+pub fn recover_needed() -> Fault {
+    problem(7, "RECOVERY_REQUIRED", "The update needs inspection. Run afterborn status and git status. No other Git operation will be aborted.")
+}
+
+pub fn Pending.ref_path(op: Pending) -> str { "refs/afterborn/transactions/${op.id}" }
+
+pub fn Pending.check_size(op: Pending, encoded: u64) fails { Fault } {
+    let observation: u64 = if !op.conflicts.is_empty() && op.observed.is_empty() { 64 } else { 0 }
+    let result = if op.result_tree.is_empty() { op.before.len() } else { 0 }
+    let candidate = if !op.conflicts.is_empty() && op.resolution_commit.is_empty() { op.before.len() } else { 0 }
+    check_control_size(encoded + observation + result + candidate) catch {
+        _ => fail problem(5, "LOCK_LIMIT", "The update would need more than 16 MiB for recovery. Update fewer sources at a time or use shorter paths."),
+    }
+}
+
+pub fn Pending.persist(op: Pending, ws: Workspace) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let data = std.json.encode(op)
+    op.check_size(data.len())?
+    std.sys.Fs.write_durable(ws.journal(), data, .Stable)?
+}
+
+pub fn pending(ws: Workspace) -> Pending needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if optional_stat(ws.journal())?.is_none() { fail problem(5, "NOT_PENDING", "There is no Afterborn operation in this worktree.") }
+    let text = read_text(ws.journal())?
+    let op = std.json.decode<Pending>(text) catch { _ => fail recover_needed() }
+    if op.format > 2 || !git_oid(op.reviewed) || !git_oid(op.id) || !git_oid(op.before) || !git_oid(op.change) || !git_oid(op.target_lock)
+        || !op.result_tree.is_empty() && !git_oid(op.result_tree) || !op.branch.starts_with("refs/heads/")
+        || !op.resolution_commit.is_empty() && (!op.cli_resolution || op.result_tree.is_empty() || !git_oid(op.resolution_commit)) { fail recover_needed() }
+    if op.branch != ws.branch {
+        fail problem(7, "RECOVERY_REQUIRED", "The pending update belongs to ${quote(op.branch)}. Preserve your work and return to that branch to recover it.")
+    }
+    op
+}
+
+pub fn marker(p: Project) -> str needs { std.sys.Host } fails { Fault } {
+    let result = run_git(p.root, ["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"])?
+    if result.status == 1 { return "" }
+    if result.status != 0 { fail recover_needed() }
+    result.scalar()?
+}
+
+pub fn unmerged(p: Project) -> Vec<str> needs { std.sys.Host } fails { Fault } {
+    conflict_paths(parse_stages(git(p.root, ["ls-files", "--unmerged", "-z"])?)?)
+}
+
+pub fn cleanup(p: Project, ws: Workspace, op: Pending) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let reference = op.ref_path()
+    let found = run_git(p.root, ["rev-parse", "--verify", "--quiet", reference.clone()])?
+    if found.status == 0 {
+        if found.scalar()? != op.change { fail recover_needed() }
+        let _ = git(p.root, ["update-ref", "-d", reference.clone(), op.change.clone()])?
+    } else if found.status != 1 { fail recover_needed() }
+    ws.clear_journal()?
+}
+
+pub fn Workspace.clear_journal(ws: Workspace) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(ws.journal())?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(ws.admin))?
+}
+
+pub fn Pending.matches(op: Pending, rows: str, index: bool) -> bool fails { Fault } {
+    if digest_entries(rows, op.conflicts, index)? == op.reviewed { return true }
+    op.format == 0 && digest_entries(rows, op.conflicts, index, 0)? == op.reviewed
+}
+
+pub fn Pending.matches_tree(op: Pending, root: str, tree: str) -> bool needs { std.sys.Host } fails { Fault } {
+    op.matches(git(root, ["ls-tree", "-rz", tree.clone()])?, false)?
+}
+
+priv fn parent_link(root: str, name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = name.split("/")
+    let prefix = ""
+    for i in 0..parts.len()-1 {
+        if i != 0 { prefix.push("/") }
+        prefix.push(parts[i])
+        let .Some(info) = optional_stat("$root/$prefix")? else { return .None }
+        if info.kind == .Symlink { return .Some(move prefix) }
+        if info.kind != .Dir { return .None }
+    }
+    .None
+}
+
+pub fn observed_state(p: Project, op: Pending) -> str needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let index = run_git(p.root, ["ls-files", "--stage", "-z"])?
+    if index.status != 0 { fail recover_needed() }
+    let digest = std.crypto.Sha256.new()
+    digest.update("${index.bytes.len()}\0")
+    digest.update(index.bytes)
+    digest = digest_git(p.root, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", "HEAD", "--"], move digest) catch {
+        Fault { code: "GIT_FAILED", .. } => fail recover_needed(),
+        _ => ?,
+    }
+    if op.format >= 2 {
+        for name in op.paths {
+            relative_path(name)?
+            let path = "${p.root}/$name"
+            let parent = std.path.parent(path) catch { _ => fail unsafe_path() }
+            digest.update("\0$name\0")
+            if parent_link(p.root, name)?.is_some() || (std.sys.Fs.resolve(parent) ?? "") != parent {
+                digest.update("parent-absent")
+                continue
+            }
+            let .Some(stat) = optional_stat(path)? else { digest.update("absent"); continue }
+            if stat.kind == .Dir { digest.update("directory"); continue }
+            if stat.len > 67_108_864 { fail recover_needed() }
+            if stat.kind == .Symlink { digest.update("link\0${std.sys.Fs.read_link(path)?}") }
+            else if stat.kind == .File {
+                digest.update("${stat.mode}\0${stat.len}\0")
+                digest.update(std.sys.Fs.read(path)?)
+            } else { fail recover_needed() }
+        }
+    }
+    std.enc.hex_str(digest.finish())
+}
+
+pub fn holds_change(p: Project, op: Pending) -> bool needs { std.sys.Host } fails { Fault } {
+    let held = run_git(p.root, ["rev-parse", "--verify", "--quiet", op.ref_path()])?
+    held.status == 0 && held.scalar()? == op.change && marker(p)? == op.change && p.head == op.before
+}
+
+priv fn same_entry_on_disk(root: str, name: str, actual: str, info: std.sys.Stat) -> bool
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if name == actual { return true }
+    let file = "$root/$actual"
+    let parent = std.path.parent(file) catch { _ => fail unsafe_path() }
+    if parent_link(root, actual)?.is_some() || (std.sys.Fs.resolve(parent) ?? "") != parent { return false }
+    let .Some(replacement) = optional_stat(file)? else { return false }
+    if identity(info) != identity(replacement) { return false }
+    let origin = std.path.parent("$root/$name") catch { _ => fail unsafe_path() }
+    if origin != parent && identity(std.sys.Fs.lstat(origin)?) != identity(std.sys.Fs.lstat(parent)?) { return false }
+    let first = std.path.file_name(name) catch { _ => fail unsafe_path() }
+    let second = std.path.file_name(actual) catch { _ => fail unsafe_path() }
+    let matches: u64 = 0
+    for entry in std.sys.Fs.list(parent)? {
+        if entry.name == first || entry.name == second { matches += 1 }
+    }
+    matches == 1
+}
+
+priv fn automatic_bytes(p: Project, op: Pending, rows: str) -> bool
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let entries: Map<str, str> = Map.new()
+    let paths: Map<str, str> = Map.new()
+    if !op.paths.is_empty() { check_attributes(p.root, "", "${std.text.join(op.paths, "\0")}\0")? }
+    for row in rows.split("\0") {
+        if row.is_empty() { continue }
+        let tab = row.find("\t") catch { _ => fail git_failed() }
+        let path = row[tab+1..row.len()].clone()
+        index_tree_path(mut paths, path)?
+        entries.insert(move path, row[0..tab].clone())
+    }
+    for item in op.paths {
+        relative_path(item)?
+        let name = parent_link(p.root, item)? ?? item.clone()
+        let ancestor = name != item
+        if ancestor && entries.contains(item) { return false }
+        let file = "${p.root}/$name"
+        let parent = std.path.parent(file) catch { _ => fail unsafe_path() }
+        if (std.sys.Fs.resolve(parent) ?? "") != parent {
+            if ancestor || entries.contains(name) || optional_stat(parent)?.is_some() { return false }
+            continue
+        }
+        let .Some(info) = optional_stat(file)? else {
+            if ancestor || entries.contains(name) { return false }
+            continue
+        }
+        if ancestor && info.kind != .Symlink { return false }
+        let .Some(actual) = paths.lookup(filename_key(name)?) else { return false }
+        if !same_entry_on_disk(p.root, name, actual, info)? { return false }
+        let .Some(row) = entries.lookup(actual) else {
+            if info.kind != .Dir { return false }
+            continue
+        }
+        let fields = row.split(" ")
+        if fields.len() != 3 || info.len > 67_108_864 { return false }
+        if info.kind == .Symlink {
+            if fields[0] != "120000" || !blob_matches(std.sys.Fs.read_link(file)?, fields[2]) { return false }
+        } else {
+            let mode = if (info.mode & 64) == 0 { "100644" } else { "100755" }
+            if info.kind != .File || mode != fields[0] { return false }
+            let expected = run_git(p.root, ["cat-file", "--filters", "--path=$actual", fields[2].clone()])?
+            if expected.status != 0 || expected.bytes != std.sys.Fs.read(file)? { return false }
+        }
+    }
+    true
+}
+
+pub fn untouched_pick(p: Project, op: Pending) -> bool needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let index = git(p.root, ["ls-files", "--stage", "-z"])?
+    if !op.matches(index, true)? { return false }
+    let tree = op.result_tree.clone()
+    if !op.conflicts.is_empty() {
+        let auto = run_git(p.root, ["rev-parse", "--verify", "--quiet", "AUTO_MERGE^{tree}"])?
+        if auto.status != 0 { return false }
+        tree = auto.scalar()?
+    }
+    if !git_oid(tree) { return false }
+    let rows = git(p.root, ["ls-tree", "-rz", tree.clone()])?
+    if !op.matches(rows, false)? || !automatic_bytes(p, op, rows)? { return false }
+    run_git(p.root, ["diff", "--no-ext-diff", "--no-textconv", "--quiet", tree.clone(), "--"])?.status == 0
+}
+
+pub fn can_abort(p: Project, op: Pending) -> bool needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if !op.conflicts.is_empty() && (op.observed.is_empty() || conflict_parent(p.root, op.before, op.conflicts)?.is_some()) { return false }
+    if !untouched_pick(p, op)? { return false }
+    check_collisions(p, op.paths) catch {
+        Fault { code, .. } if code == "UNTRACKED_COLLISION" => return false,
+        _ => ?,
+    }
+    if op.conflicts.is_empty() { return true }
+    if op.format == 0 && observed_state(p, op)? != op.observed {
+        let index = git(p.root, ["ls-files", "--stage", "-z"])?
+        let work = git(p.root, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", "HEAD", "--"])?
+        return git_input(p.root, ["hash-object", "--no-filters", "--stdin"], "$index\0$work")? == op.observed
+    }
+    observed_state(p, op)? == op.observed
+}
+
+pub fn Pending.review_advice(op: Pending) -> str {
+    "Git committed a changed resolution. Review git diff ${op.result_tree} ${op.resolution_commit} and run afterborn update --continue --review ${op.resolution_commit} to accept it."
+}
+
+pub fn operation_reply(p: Project, ws: Workspace) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if optional_stat(ws.journal())?.is_none() {
+        let dirty = !git(p.root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"])?.is_empty()
+        let state = if dirty { "Tracked changes" } else { "Clean" }
+        return Reply { text: "$state. No pending update.", data: "{\"pending\":false,\"dirty\":$dirty,\"head\":${quote(p.head)}}" }
+    }
+    let op = pending(ws)?
+    let stages = parse_stages(git(p.root, ["ls-files", "--unmerged", "-z"])?)?
+    let paths = conflict_paths(stages)
+    let owned = holds_change(p, op)?
+    let abortable = owned && can_abort(p, op)?
+    let advice = if !owned && !marker(p)?.is_empty() { "Git operation ownership cannot be verified. Preserve all changes and inspect git status." }
+        else if op.resolution_commit == p.head { op.review_advice() }
+        else if !owned && p.head != op.before { "Inspect git log --first-parent and the update commit. Run afterborn update --continue to verify it and keep later commits." }
+        else if !owned { "Inspect git status. If the original checkout is clean, run afterborn update --abort to finish cancellation." }
+        else if abortable && op.conflicts.is_empty() { "The reviewed update is staged. Check signing and hooks before afterborn update --continue, or cancel with afterborn update --abort." }
+        else if paths.is_empty() { "Review the staged resolution and run afterborn update --continue." }
+        else if abortable { "Resolve and stage the listed paths, then run afterborn update --continue. To abandon this untouched conflict run afterborn update --abort." }
+        else { "Preserve current edits, then resolve, stage and run afterborn update --continue. Automatic rollback is unavailable." }
+    let text = "Pending update ${op.id}\n$advice"
+    for path in paths { text.push("\n  conflict  ${quote(path)}") }
+    Reply { text: move text, data: "{\"pending\":true,\"canAbort\":$abortable,\"advice\":${quote(advice)},\"operationId\":${quote(op.id)},\"conflicts\":${std.json.encode(paths)},\"stages\":${std.json.encode(stages)},\"owned\":$owned,\"before\":${quote(op.before)}}" }
+}

@@ -1,0 +1,369 @@
+namespace afterborn
+
+pub fn changed_paths(repo: str, from: str, to: str) -> Vec<str> needs { std.sys.Host } fails { Fault } {
+    let text = git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", from.clone(), to.clone(), "--"])?
+    let paths: Vec<str> = []
+    for path in text.split("\0") { if !path.is_empty() { paths.push(path.clone()) } }
+    paths
+}
+
+priv fn file_effects(repo: str, from: str, to: str) -> Map<str, str> needs { std.sys.Host } fails { Fault } {
+    let rows = git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-status", "-z", from.clone(), to.clone(), "--"])?.split("\0")
+    let changes: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i + 1 < rows.len() {
+        let kind = match rows[i] {
+            "A" => "add",
+            "D" => "delete",
+            "M" | "T" => "modify",
+            _ => fail git_failed(),
+        }
+        changes.insert(rows[i+1].clone(), move kind)
+        i += 2
+    }
+    if i + 1 != rows.len() || !rows[i].is_empty() { fail git_failed() }
+    changes
+}
+
+pub fn commit_tree(repo: str, tree: str, parent: str) -> str needs { std.sys.Host } fails { Fault } {
+    let args: Vec<str> = ["-c", "commit.gpgSign=false", "commit-tree", tree.clone(), "-m", "Update project sources with Afterborn"]
+    if !parent.is_empty() { args.push("-p"); args.push(parent.clone()) }
+    let r = invoke_git(repo, move args, synthetic_env())?
+    let oid = r.scalar()?
+    if r.status != 0 || !git_oid(oid) { fail git_failed() }
+    oid
+}
+
+priv fn project_change(store: str, input: MergeInput, detect_renames: bool = true) -> (str, Vec<Stage>, Map<str, str>) needs { std.sys.Host } fails { Fault } {
+    let answer = merge_trees(store, input, detect_renames)?
+    if answer.status > 1 { fail git_failed() }
+    let text = answer.text()?
+    let end = text.find("\0") catch { _ => fail git_failed() }
+    let tree = text[0..end].clone()
+    if !git_oid(tree) { fail git_failed() }
+    let sep = text.find("\0\0") catch { _ => fail git_failed() }
+    let stages = if sep > end { parse_stages(text[end+1..sep].clone())? } else { [] }
+    let reasons = merge_reasons(text[sep+2..text.len()].clone(), stages)?
+    if (answer.status == 1) != !stages.is_empty() {
+        fail problem(5, "UNCLASSIFIED_CONFLICT", "Git could not safely identify all conflicted paths.")
+    }
+    (move tree, move stages, move reasons)
+}
+
+priv fn by_path(files: Vec<Record>) -> Map<str, Record> {
+    let rows: Map<str, Record> = Map.new()
+    for entry in files { rows.insert(entry.path.clone(), entry.clone()) }
+    rows
+}
+
+priv fn classify(old: Vec<Record>, new: Vec<Record>, local: Vec<str>, incoming: Vec<str>, affected: Map<str, str>, reasons: Map<str, str>, controls: Vec<str>)
+    -> Vec<Action> fails { Fault } {
+    let before = by_path(old)
+    let after = by_path(new)
+    let changed: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    for path in local { let _ = changed.insert(path.clone()) }
+    for path in incoming { let _ = paths.insert(path.clone()) }
+    for path in affected.keys_view() { let _ = paths.insert(path.clone()) }
+    for path in reasons.keys_view() { let _ = paths.insert(path.clone()) }
+    let names = paths.items_view().to_vec()
+    names.sort()
+    let actions: Vec<Action> = []
+    for name in names {
+        let control_file = controls.contains(name)
+        let owners: Vec<str> = []
+        let strategy = "control"
+        if !control_file {
+            let found = after.lookup(name)
+            if found.is_none() { found = before.lookup(name) }
+            let .Some(entry) = found else {
+                fail problem(5, "UNEXPECTED_PATH", "A Git rename would change unmanaged path ${quote(name)}. Review local and template renames before transferring ownership.")
+            }
+            owners = participants(entry)
+            strategy = entry.strategy.clone()
+        }
+        let kind = if control_file { "metadata" } else if !before.contains(name) { "add" }
+            else if !after.contains(name) { "delete" } else { "modify" }
+        let conflict = reasons.contains(name)
+        let edited = changed.contains(name)
+        let outcome = if conflict { "conflict" } else if !affected.contains(name) { "preserve" }
+            else if edited { "merged" } else { "apply" }
+        let reason = if conflict { reasons.lookup(name) ?? "overlapping_edits" } else if !affected.contains(name) { "already_present" }
+            else if edited { "disjoint_edits" } else { "upstream_change" }
+        actions.push(Action { path: name.clone(), kind: move kind, owners: move owners, strategy: move strategy,
+            local: if edited { "edited" } else { "unchanged" }, upstream: "edited", outcome: move outcome, reason: move reason })
+    }
+    actions
+}
+
+pub fn merge_preview(store: str, p: Project, ws: Workspace, target: Lock, config: str, selected: Vec<str>, revisions: Vec<RevisionChange>, policy: Application = Application {}) -> Preview
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    check_inventory_limits(store, target)?
+    let tasks = review_tasks(p.root, target.sources)
+    let info = std.sys.Fs.lstat(ws.admin)?
+    let scope = blob_id(store, "${info.dev} ${info.inode} ${p.root}")?
+    if needs_preparation(tasks) {
+        check_pending_owners(p.lock.files, target)?
+        let tree = git(store, ["rev-parse", "${p.head}^{tree}"])?
+        let plan = Plan { tasks: move tasks, owners: target.owners.clone(), decisions: policy.decisions.clone(),
+            revisions: revisions.clone(), project: move scope, branch: ws.branch.clone(), base_head: p.head.clone(),
+            input_lock: blob_id(store, p.accepted)?, proposed_lock: blob_id(store, target.checked_text(true)?)?,
+            selected_sources: selected.clone(), sources: target.sources.clone(), stages: [], actions: [], conflicts: [],
+            reviewed_entries: unaffected(store, tree, [])?, expected_tree: tree.clone(), changed: true, git_version: git(store, ["--version"])? }
+        plan.plan_id = blob_id(store, std.json.encode(plan))?
+        return Preview { plan: move plan, merged: move tree, pristine: target.pristine_tree.clone(), change: "", files: [] }
+    }
+    let initial = p.accepted.is_empty()
+    let drift = if initial { adoption_drift(p, target)? } else { policy.preserve.clone() }
+    let proposed = target.clone()
+    let Effective { old, new, protected_paths, resolved_paths } = application(store, p, mut proposed, policy)?
+    let moves = check_provenance(store, p, target, revisions)?
+    let old_lock = control(store, "afterborn.lock", p.accepted)?
+    let new_lock = control(store, "afterborn.lock", proposed.checked_text()?)?
+    let controls: Vec<str> = ["afterborn.lock", "afterborn.toml"]
+    if !initial {
+        old.push(old_lock.clone())
+        old.push(control(store, "afterborn.toml", p.config)?)
+    }
+    for pin in target.sources {
+        if pin.source.recipe.is_empty() || previous(p.lock.sources, pin.source.id).is_some() { continue }
+        let path = pin.source.recipe.clone()
+        let existing = run_git(store, ["--literal-pathspecs", "ls-tree", "-z", p.head.clone(), "--", path.clone()])?
+        if existing.status != 0 || !existing.bytes.is_empty() {
+            fail problem(5, "RECIPE_COLLISION", "Choose a new file name for the project recipe.")
+        }
+        controls.push(path.clone())
+        new.push(Record { owner: "", origin: path.clone(), path: move path, mode: "100644", blob: pin.recipe_blob.clone() })
+    }
+    new.push(new_lock.clone())
+    new.push(control(store, "afterborn.toml", config)?)
+    let a = write_index(store, old)?
+    let b = write_index(store, new)?
+    let base = commit_tree(store, a, "")?
+    let change = commit_tree(store, b, base)?
+    let input = MergeInput { base: base.clone(), head: p.head.clone(), change: change.clone() }
+    let (result, stages, reasons) = project_change(store, input)?
+    let conflicts = conflict_paths(stages)
+    verify_namespace(store, result)?
+    if !resolved_paths.is_empty() {
+        let differences = changed_paths(store, b, result)?
+        for path in conflicts { differences.push(path.clone()) }
+        for path in differences {
+            if resolved_paths.contains(path) {
+                fail problem(5, "AMBIGUOUS_MOVE", "Git would change the file ownership decision for ${quote(path)}.")
+            }
+        }
+    }
+    if !moves.is_empty() { verify_moves(store, moves, old, new, input, result, stages)? }
+    let incoming = changed_paths(store, a, b)?
+    let changed_input = ""
+    for path in incoming { changed_input.push("$path\0") }
+    check_attributes(p.root, "", changed_input)?
+    let local = changed_paths(store, a, p.head)?
+    if !initial && (!target.owners.is_empty() || !p.lock.owners.is_empty()) {
+        local = [path.clone() for path in local if controls.contains(path)]
+        for path in changed_paths(store, p.lock.pristine_tree, p.head)? {
+            if !controls.contains(path) { local.push(path.clone()) }
+        }
+        for path in changed_paths(store, p.lock.pristine_tree, target.pristine_tree)? { incoming.push(path.clone()) }
+    }
+    let affected = file_effects(store, p.head, result)?
+    let actions = classify(p.lock.files, target.files, local, incoming, affected, reasons, controls)?
+    for i in 0..actions.len() {
+        if !protected_paths.contains(actions[i].path) { continue }
+        if actions[i].outcome != "preserve" { fail problem(5, "PROTECTED_PATH", "A Git rename would change protected file ${quote(actions[i].path)}. Check the ownership rules in afterborn.toml and apply the rename separately.") }
+        actions[i].reason = "ownership_policy"
+    }
+    if conflict_parent(store, p.head, conflicts)? is .Some(path) {
+        fail problem(5, "CONFLICT_PARENT", "Git cannot safely abort a conflict inside ${quote(path)} while that path is a tracked file.")
+    }
+    let files = [item.path.clone() for item in actions]
+    check_collisions(p, files)?
+    let tree = git(store, ["rev-parse", "${p.head}^{tree}"])?
+    let plan = Plan { tasks: move tasks, owners: target.owners.clone(), decisions: policy.decisions.clone(), drift: move drift, revisions: revisions.clone(), project: move scope, branch: ws.branch.clone(), base_head: p.head.clone(), input_lock: old_lock.blob.clone(),
+        proposed_lock: new_lock.blob.clone(), selected_sources: selected.clone(), sources: target.sources.clone(),
+        stages: move stages, reviewed_entries: unaffected(store, result, conflicts)?,
+        actions: move actions, conflicts: conflicts.clone(), expected_tree: if conflicts.is_empty() { result.clone() } else { "" },
+        changed: result != tree || !conflicts.is_empty(), git_version: git(store, ["--version"])? }
+    plan.plan_id = blob_id(store, std.json.encode(plan))?
+    Preview { policy: policy.clone(), plan: move plan, files: move files, effects: move affected, pristine: target.pristine_tree.clone(), change: move change, merged: move result }
+}
+
+priv fn declared_moves(old: Lock, target: Lock, before: Map<str, Record>, revisions: Vec<RevisionChange>, mut origins: Map<str, str>)
+    -> Map<str, str> fails { Fault } {
+    let claimed: Map<str, str> = Map.new()
+    for revision in revisions {
+        if revision.migrations.is_empty() { continue }
+        let .Some(prior) = previous(old.sources, revision.id) else { fail invalid_lock() }
+        let .Some(next) = previous(target.sources, revision.id) else { fail invalid_lock() }
+        for step in revision.migrations {
+            if step.kind != "rename-path" { continue }
+            let from = prior.source.output_path(step.from)
+            let .Some(entry) = before.lookup(from) else { continue }
+            if entry.owner != revision.id { continue }
+            let to = next.source.output_path(migrate_path(step.from, revision.migrations))
+            if claimed.contains(to) {
+                fail problem(5, "MIGRATION_COLLISION", "Multiple files would move to ${quote(to)}. Give each file its own destination.")
+            }
+            claimed.insert(to.clone(), move from)
+            origins.insert("${entry.owner}\0${entry.origin}", move to)
+        }
+    }
+    move claimed
+}
+
+priv fn check_pending_owners(current: Vec<Record>, target: Lock) fails { Fault } {
+    if current.is_empty() { return }
+    let pending: Map<str, Vec<str>> = Map.new()
+    for pin in target.sources {
+        for task in pin.tasks {
+            if task.phase == "prepare" && task.output_blob.is_empty() {
+                pending.push_entry(pin.source.output_path(task.output), pin.source.id.clone())
+            }
+        }
+    }
+    for file in target.files {
+        if !pending.contains(file.path) { continue }
+        for id in participants(file) { pending.push_entry(file.path.clone(), id.clone()) }
+    }
+    for entry in current {
+        let .Some(owners) = pending.lookup(entry.path) else { continue }
+        for pin in target.sources {
+            if !owners.contains(pin.source.id) { continue }
+            check_transfer(entry, pin.source.id, owners)?
+            break
+        }
+    }
+}
+
+priv fn check_transfer(before: Record, owner: str, owners: Vec<str>) fails { Fault } {
+    if !participants(before).contains(owner) && !owners.contains(before.owner) { fail transfer(before, owner) }
+}
+
+priv fn check_provenance(store: str, p: Project, target: Lock, revisions: Vec<RevisionChange>)
+    -> Map<str, str> needs { std.sys.Host } fails { Fault } {
+    let moves: Map<str, str> = Map.new()
+    if p.lock.files.is_empty() { return move moves }
+    let origins: Map<str, str> = Map.new()
+    let before = by_path(p.lock.files)
+    let after = by_path(target.files)
+    for item in target.files { origins.insert("${item.owner}\0${item.origin}", item.path.clone()) }
+    let claimed = declared_moves(p.lock, target, before, revisions, mut origins)?
+    for entry in p.lock.files {
+        if after.lookup(entry.path) is .Some(incoming) && incoming.owner != entry.owner {
+            check_transfer(entry, incoming.owner, participants(incoming))?
+        }
+        let .Some(to) = origins.lookup("${entry.owner}\0${entry.origin}") else { continue }
+        if to == entry.path { continue }
+        if after.lookup(to) is .Some(next) && next.owner != entry.owner { fail transfer(entry, next.owner) }
+        if claimed.lookup(to) is .Some(other) && other != entry.path { fail ambiguous_move(entry.path) }
+        claimed.insert(to.clone(), entry.path.clone())
+        moves.insert(entry.path.clone(), to.clone())
+    }
+    if target.files.is_empty() || p.lock.pristine_tree == target.pristine_tree { return move moves }
+    let rows = git(store, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames",
+        "--diff-filter=R", p.lock.pristine_tree.clone(), target.pristine_tree.clone(), "--"])?.split("\0")
+    let i: u64 = 0
+    while i+2 < rows.len() {
+        let .Some(left) = before.lookup(rows[i+1]) else { fail invalid_lock() }
+        let .Some(right) = after.lookup(rows[i+2]) else { fail invalid_lock() }
+        if left.owner != right.owner { fail transfer(left, right.owner) }
+        if !moves.contains(left.path) && !claimed.contains(right.path) {
+            moves.insert(left.path.clone(), right.path.clone())
+        }
+        i += 3
+    }
+    move moves
+}
+
+priv fn ambiguous_move(path: str) -> Fault {
+    problem(5, "AMBIGUOUS_MOVE", "A rename could reassign local edits on ${quote(path)}. Separate the moves before updating.")
+}
+
+priv struct Projection {
+    moves: Map<str, str> = Map.new(),
+    rename_deletes: Set<str> = Set.new(),
+    retired: Set<str> = Set.new(),
+}
+
+priv fn Projection.tree(proof: Projection, store: str, files: Vec<Record>, unchanged: str) -> str needs { std.sys.Host } fails { Fault } {
+    if proof.moves.is_empty() { return unchanged.clone() }
+    let projected: Vec<Record> = []
+    for file in files {
+        if proof.retired.contains(file.path) { continue }
+        let entry = file.clone()
+        if proof.moves.lookup(file.path) is .Some(to) { entry.path = to.clone() }
+        projected.push(move entry)
+    }
+    ensure_distinct(projected)?
+    commit_tree(store, write_index(store, projected)?, "")?
+}
+
+priv fn has_stage(rows: Map<str, Stage>, path: str, side: str, file: Record) -> bool {
+    let .Some(stage) = rows.lookup("$side\0$path") else { return false }
+    stage.blob == file.blob && stage.mode == file.mode
+}
+
+priv fn project_moves(moves: Map<str, str>, base: Vec<Record>, target: Vec<Record>, local: Map<str, Record>, stages: Vec<Stage>)
+    -> Projection fails { Fault } {
+    let incoming = by_path(target)
+    let accepted = by_path(base)
+    let rows: Map<str, Stage> = Map.new()
+    for stage in stages { rows.insert("${stage.side}\0${stage.path}", stage.clone()) }
+    let proof = Projection {}
+    let destinations = PathClaims {}
+    for (from, to) in moves.entries() {
+        let .Some(entry) = accepted.lookup(from) else { continue }
+        let source = local.lookup(from)
+        let destination = local.lookup(to)
+        let occupied = accepted.lookup(to)
+        if incoming.contains(from) || occupied.is_some() {
+            if !same_entry(source, .Some(entry.clone())) { fail ambiguous_move(from) }
+            if occupied.is_some() && !same_entry(destination, occupied) { fail ambiguous_move(to) }
+            continue
+        }
+        let .Some(next) = incoming.lookup(to) else { continue }
+        if source.is_none() && destination.is_none() && has_stage(rows, to, "base", entry) &&
+            has_stage(rows, to, "upstream", next) && !rows.contains("local\0$to") {
+            let _ = proof.rename_deletes.insert(to.clone())
+            continue
+        }
+        if destination.is_some() && (source.is_some() || !rows.contains("base\0$to") && rows.contains("local\0$to")) { continue }
+        proof.moves.insert(from.clone(), to.clone())
+        destinations.add(to)?
+    }
+    if proof.moves.is_empty() { return move proof }
+    for file in base {
+        if incoming.contains(file.path) || proof.moves.contains(file.path) || !destinations.overlaps(file.path)? { continue }
+        let current = local.lookup(file.path)
+        if current.is_some() && !same_entry(current, .Some(file.clone())) { fail ambiguous_move(file.path) }
+        let _ = proof.retired.insert(file.path.clone())
+    }
+    move proof
+}
+
+priv fn verify_moves(store: str, moves: Map<str, str>, base: Vec<Record>, target: Vec<Record>, input: MergeInput, result: str, stages: Vec<Stage>)
+    needs { std.sys.Host } fails { Fault } {
+    let current = tree_records(store, input.head)?
+    let local = by_path(current)
+    let proof = project_moves(moves, base, target, local, stages)?
+    let expected = MergeInput { base: proof.tree(store, base, input.base)?,
+        head: proof.tree(store, current, input.head)?, change: input.change.clone() }
+    let (tree, entries, _) = project_change(store, expected, false)?
+    let pending = [stage.clone() for stage in stages if !proof.rename_deletes.contains(stage.path)]
+    if entries == pending {
+        if result == tree { return }
+        let conflicts = conflict_paths(stages)
+        if !conflicts.is_empty() && unaffected(store, result, conflicts)? == unaffected(store, tree, conflicts)? { return }
+    }
+    for entry in base {
+        if !moves.contains(entry.path) { continue }
+        if local.lookup(entry.path) is .Some(file) && file.mode == entry.mode && file.blob == entry.blob { continue }
+        fail ambiguous_move(entry.path)
+    }
+    fail problem(5, "AMBIGUOUS_MOVE", "Git's merge differs from the expected file moves. Separate the moves before updating.")
+}
+
+priv fn transfer(before: Record, owner: str) -> Fault {
+    problem(5, "OWNER_TRANSFER", "An update would transfer ${quote(before.path)} from ${before.owner} to $owner. Detach or separate the source paths before updating.")
+}

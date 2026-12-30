@@ -1,0 +1,248 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct OptionHelp { flag: str, value: str, repeatable: bool, summary: str }
+
+@derive(std.Json)
+pub struct CommandHelp {
+    name: str = "",
+    group: str,
+    usage: str,
+    summary: str,
+    effect: str,
+    guide: str,
+    examples: Vec<str>,
+    options: Vec<OptionHelp> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CommandReference {
+    commands: Vec<CommandHelp>,
+    global_options: Vec<OptionHelp>,
+}
+
+pub fn command_reference() -> CommandReference {
+    CommandReference { commands: command_catalog(), global_options: describe_options(GLOBAL_FLAGS) }
+}
+
+priv fn option_help(flag: str) -> str {
+    match flag {
+        "--json" => "Return a single JSON result without prompts or styling",
+        "--agent" => "Use the same JSON protocol for a coding agent",
+        "--quiet" => "Suppress human output on success",
+        "--non-interactive" => "Never ask for input",
+        "--color" => "Choose when to style human output",
+        "--no-color" => "Disable terminal styling",
+        "--abort" => "Cancel an untouched pending update",
+        "--adopt-existing" => "Accept an existing project path for this layer",
+        "--all" => "Select all sources",
+        "--allow-conflicts" => "Allow Git to leave conflicts for manual resolution",
+        "--allow-remote" => "Permit network reads of accepted sources in this session",
+        "--allow-source" => "Permit this exact local source directory",
+        "--approve" => "Authorize the exact operation shown by a preview",
+        "--approve-abort" => "Grant this session one pending abort",
+        "--approve-continue" => "Grant this session the staged resolution",
+        "--approve-plan" => "Grant access to one host-reviewed plan file",
+        "--as" => "Name this source in the project",
+        "--ask" => "Review inputs interactively in a terminal",
+        "--base" => "Identify the revision originally used for this project",
+        "--bind" => "Read an answer from another source",
+        "--ca-file" => "Trust this CA for provider discovery",
+        "--continue" => "Finish the staged resolution",
+        "--data" => "Set a nonsecret input or qualified source input",
+        "--data-file" => "Read typed inputs from JSON or TOML",
+        "--defaults" => "Use available defaults without prompting",
+        "--depends-on" => "Resolve this source before the new layer",
+        "--dest" => "Set a destination relative to the project root",
+        "--dry-run" => "Preview effects without applying changes",
+        "--fail-on-update" => "Exit with status 3 when a revision is available",
+        "--frozen" => "Verify the accepted state without network access",
+        "--host" => "Use this HTTPS API origin, including any service prefix",
+        "--keep-local" => "Keep the project version. In structured merges this chooses local values for contested owned keys.",
+        "--limit" => "Return up to 1–100 matches, default 25",
+        "--metadata" => "Read committed Copier or Cruft metadata",
+        "--offline" => "Use local sources and cached revisions only",
+        "--output" => "Write a new file outside the project",
+        "--owners" => "Read ownership and merge policies from TOML",
+        "--plan" => "Use the exact revisions in a saved plan",
+        "--project" => "Select the Azure DevOps project",
+        "--provider" => "Search a provider API instead of a local catalog",
+        "--prune" => "Remove unchanged files owned only by this source",
+        "--recipe" => "Apply this project-owned recipe to the source",
+        "--ref" => "Select a Git branch, tag or commit",
+        "--registry" => "Use the specified local catalog",
+        "--renderer" => "Choose the source renderer",
+        "--review" => "Require the matching reviewed preview ID",
+        "--root" => "Bind this session to a single project",
+        "--save" => "Save the review outside this checkout",
+        "--snapshot" => "Adopt a pristine directory as the baseline",
+        "--show" => "Show one generated text file with --dry-run",
+        "--source" => "Select this source by its project ID",
+        "--subdir" => "Read only this directory in the source",
+        "--take-upstream" => "Take the upstream version. In structured merges this chooses upstream values for contested owned keys.",
+        "--token-stdin" => "Read the provider token from a pipe",
+        "--upstream" => "Compare the two pristine template versions",
+        "--version-range" => "Track releases within a SemVer range",
+        "--workspace" => "Choose a Bitbucket workspace or Azure organization",
+        "--yes" => "Confirm this command without an interactive prompt",
+        _ => "",
+    }
+}
+
+priv fn describe_options(names: str, command: str = "") -> Vec<OptionHelp> {
+    let result: Vec<OptionHelp> = []
+    for flag in names.split(" ") {
+        if flag.is_empty() { continue }
+        let summary = if flag == "--all" && command == "help" { "Show every command and option" }
+            else if flag == "--review" && command == "update" { "Require this plan ID or, with --continue, accept this changed commit ID" }
+            else { option_help(flag) }
+        result.push(OptionHelp { flag: flag.clone(), value: option_value(flag), repeatable: repeating(flag, command), summary: move summary })
+    }
+    result
+}
+
+pub fn command_catalog() -> Vec<CommandHelp> {
+    let commands: Vec<CommandHelp> = [
+        CommandHelp { group: "Projects", usage: "init SOURCE [DEST]", summary: "Create a project with its own Git history",
+            effect: "write", guide: "overview", examples: ["afterborn init ./starter ./orders --dry-run", "afterborn init ./starter ./orders --yes"] },
+        CommandHelp { group: "Projects", usage: "adopt SOURCE --base REV", summary: "Connect an existing project at a known revision",
+            effect: "write", guide: "adoption", examples: ["afterborn adopt ../starter --base v1.0.0 --dry-run", "afterborn adopt ../starter --metadata .copier-answers.yml --dry-run", "afterborn adopt --snapshot ../pristine --dry-run"] },
+        CommandHelp { group: "Projects", usage: "add SOURCE --as ID", summary: "Add a source with its own update policy",
+            effect: "write", guide: "layers", examples: ["afterborn add ../ci --as ci --dry-run"] },
+        CommandHelp { group: "Projects", usage: "remove ID", summary: "Detach a source and keep its files by default",
+            effect: "write", guide: "layers", examples: ["afterborn remove ci --dry-run"] },
+        CommandHelp { group: "Projects", usage: "list", summary: "List sources and their accepted revisions",
+            effect: "read", guide: "layers", examples: ["afterborn list --json"] },
+        CommandHelp { group: "Projects", usage: "explain PATH", summary: "Show who owns a file and what changed locally",
+            effect: "read", guide: "ownership", examples: ["afterborn explain README.md"] },
+        CommandHelp { group: "Updates", usage: "status", summary: "Check pending work and recovery options",
+            effect: "read", guide: "recovery", examples: ["afterborn status --agent"] },
+        CommandHelp { group: "Updates", usage: "outdated", summary: "Find newer source revisions",
+            effect: "fetch", guide: "sources", examples: ["afterborn outdated --fail-on-update --agent"] },
+        CommandHelp { group: "Updates", usage: "plan", summary: "Preview changes and conflicts",
+            effect: "preview", guide: "update", examples: ["afterborn plan --source app --save ../review.json", "afterborn plan --offline --agent"] },
+        CommandHelp { group: "Updates", usage: "diff", summary: "Show the project patch or the upstream changes",
+            effect: "preview", guide: "update", examples: ["afterborn diff --plan ../review.json", "afterborn diff --upstream --plan ../review.json"] },
+        CommandHelp { group: "Updates", usage: "update", summary: "Apply a reviewed plan or resolve an update",
+            effect: "write", guide: "update", examples: ["afterborn update --dry-run", "afterborn update --plan ../review.json", "afterborn update --continue", "afterborn update --abort"] },
+        CommandHelp { group: "Updates", usage: "check", summary: "Verify the accepted project baseline",
+            effect: "read", guide: "sources", examples: ["afterborn check --frozen"] },
+        CommandHelp { group: "Updates", usage: "propose", summary: "Prepare a local review branch for CI",
+            effect: "write", guide: "proposals", examples: ["afterborn propose --dry-run --save ../review.json", "afterborn propose --plan ../review.json --yes"] },
+        CommandHelp { group: "Updates", usage: "export PATH --plan FILE --output FILE", summary: "Save one upstream file outside the project",
+            effect: "write", guide: "ownership", examples: ["afterborn export README.md --plan ../review.json --output ../incoming.md"] },
+        CommandHelp { group: "Sources", usage: "search QUERY", summary: "Find repositories or catalog entries",
+            effect: "fetch", guide: "discovery", examples: ["afterborn search starter --provider github", "afterborn search app --registry team.toml"] },
+        CommandHelp { group: "Sources", usage: "registry list", summary: "Show entries in a local catalog",
+            effect: "read", guide: "registry", examples: ["afterborn registry list --registry team.toml"] },
+        CommandHelp { group: "Sources", usage: "cache <info|prune>", summary: "Inspect storage and prune obsolete Git copies",
+            effect: "write", guide: "cache", examples: ["afterborn cache info", "afterborn cache prune --dry-run"] },
+        CommandHelp { group: "Sources", usage: "template <inspect|test> SOURCE", summary: "Inspect a template or run its declared cases",
+            effect: "preview", guide: "templates", examples: ["afterborn template inspect ./starter", "afterborn template test ./starter"] },
+        CommandHelp { group: "Sources", usage: "task <prepare|restore|run|status|acknowledge>", summary: "Review or run an approved template task",
+            effect: "write", guide: "tasks", examples: ["afterborn task status", "afterborn task restore --dry-run"] },
+        CommandHelp { group: "Tools", usage: "mcp [--root DIR]", summary: "Start the workspace MCP server over stdio",
+            effect: "serve", guide: "mcp", examples: ["afterborn mcp --root ./orders --allow-source ./starter"] },
+        CommandHelp { group: "Tools", usage: "guide [TOPIC]", summary: "Read or search the offline manual",
+            effect: "read", guide: "overview", examples: ["afterborn guide list", "afterborn guide search private", "afterborn guide agents --agent"] },
+        CommandHelp { group: "Tools", usage: "doctor", summary: "Check Git and system capabilities",
+            effect: "read", guide: "sources", examples: ["afterborn doctor --agent"] },
+        CommandHelp { group: "Tools", usage: "version", summary: "Print the installed version",
+            effect: "read", guide: "json", examples: ["afterborn version --json"] },
+        CommandHelp { group: "Tools", usage: "help [COMMAND]", summary: "See examples and option descriptions",
+            effect: "read", guide: "agents", examples: ["afterborn help update", "afterborn --help-all --agent"] },
+    ]
+    for i in 0..commands.len() {
+        let name = commands[i].usage.split(" ")[0].clone()
+        commands[i].name = name.clone()
+        commands[i].options = describe_options(options(name), name)
+    }
+    commands
+}
+
+pub fn help_row(left: str, right: str, width: u64) -> str {
+    let row = "  $left"
+    let pad = left.len()
+    if pad > width { row.push("\n  "); pad = 0 }
+    while pad < width { row.push(" "); pad += 1 }
+    let column = width + 4
+    let used = column
+    row.push("  ")
+    for word in right.split(" ") {
+        if used > column && used + word.len() >= 80 {
+            row.push("\n")
+            for _ in 0..column { row.push(" ") }
+            used = column
+        } else if used > column { row.push(" "); used += 1 }
+        row.push(word)
+        used += word.len()
+    }
+    row
+}
+
+priv fn option_list(flags: Vec<OptionHelp>) -> str {
+    let text = ""
+    for opt in flags {
+        let label = opt.flag.clone()
+        if !opt.value.is_empty() { label.push(" ${opt.value}") }
+        let summary = opt.summary.clone()
+        if opt.repeatable { summary.push(" (repeatable)") }
+        text.push("\n${help_row(label, summary, 23)}")
+    }
+    text
+}
+
+priv fn command_details(command: CommandHelp) -> str {
+    let text = "  afterborn ${command.usage}\n${command.summary}\n\nExamples"
+    for example in command.examples { text.push("\n  $example") }
+    if !command.options.is_empty() { text.push("\n\nOptions${option_list(command.options)}") }
+    text.push("\n\nGuide    afterborn guide ${command.guide}")
+    text
+}
+
+pub fn help(q: Request) -> Reply fails { Fault } {
+    let requested = q.word(0)
+    let reference = command_reference()
+    let flags = reference.global_options
+    let text = "Afterborn $VERSION"
+    let commands: Vec<CommandHelp> = []
+    let group = ""
+    let detailed = !requested.is_empty() || q.has("--all")
+    if requested.is_empty() {
+        text.push("   Keep your changes as templates evolve\n\nUsage    afterborn <command> [options]")
+    }
+    for row in reference.commands {
+        if !requested.is_empty() && requested != row.name { continue }
+        if detailed { text.push("\n\n${command_details(row)}") }
+        else {
+            if group != row.group { group = row.group.clone(); text.push("\n\n$group") }
+            text.push("\n${help_row(row.name, row.summary, 10)}")
+        }
+        commands.push(row.clone())
+    }
+    if commands.is_empty() { fail usage("Unknown command. Run afterborn --help.") }
+    if detailed { text.push("\n\nGlobal options${option_list(flags)}") }
+    else {
+        text.push("\n\nGet started   afterborn guide\nExamples      afterborn help update\nAll options   afterborn --help-all\nAgents        afterborn guide agents --json")
+    }
+    Reply { data: "{\"help\":${quote(text)},\"commands\":${std.json.encode(commands)},\"globalOptions\":${std.json.encode(flags)}}", text: move text }
+}
+
+test "every command example parses, options are explained and guides resolve" {
+    let names: Set<str> = Set.new()
+    let pages = [topic.name.clone() for topic in topics()]
+    for command in command_catalog() {
+        assert names.insert(command.name.clone())
+        assert pages.contains(command.guide)
+        assert !command.examples.is_empty()
+        for option in command.options { assert !option.summary.is_empty() }
+        for example in command.examples {
+            assert example.starts_with("afterborn ")
+            let args = example[10..example.len()].clone().split(" ")
+            let parsed = parse(args)?
+            assert parsed.command == command.name
+        }
+    }
+    for option in describe_options(GLOBAL_FLAGS) { assert !option.summary.is_empty() }
+}

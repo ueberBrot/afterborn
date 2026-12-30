@@ -1,0 +1,139 @@
+namespace afterborn
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TemplateTask {
+    id: str,
+    phase: str,
+    runtime: str = "lua",
+    input: str,
+    output: str,
+    script_hash: str,
+    @std.Json(omit_empty) input_hash: str = "",
+    @std.Json(omit_empty) output_blob: str = "",
+}
+
+pub struct Script { task: TemplateTask, code: str }
+
+@derive(std.Json)
+pub struct TaskReview {
+    source: str,
+    task: TemplateTask,
+    state: str,
+    workspace: str = "isolated-memory",
+    @std.Json(omit_empty) approval: str = "",
+    @std.Json(omit_empty) destination: str = "",
+    @std.Json(omit_empty) revision: str = "",
+    @std.Json(omit_empty) head: str = "",
+}
+
+pub fn invalid_task() -> Fault {
+    problem(2, "INVALID_TASK", "Declare a bounded Lua script with one regular text input and one new output. Run afterborn guide tasks.")
+}
+
+pub fn missing_approval() -> Fault {
+    problem(5, "TASK_APPROVAL", "Review the exact script and inputs. Supply the matching --approve value to afterborn task, or regenerate the preview.")
+}
+
+pub fn blocked_task() -> Fault {
+    problem(5, "PREPARATION_REQUIRED", "Prepare the declared output separately and review the new preview. Run afterborn guide tasks.")
+}
+
+pub fn task_hash(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+pub fn task_scripts(doc: toml.Value) -> Vec<Script> fails { Fault } {
+    let scripts: Vec<Script> = []
+    let ids: Set<str> = Set.new()
+    let outputs: Set<str> = Set.new()
+    for row in table_list(doc, "tasks")? {
+        allow_keys(row, "id phase runtime input output script")?
+        let code = field(row, "script", "")?
+        let task = TemplateTask { id: field(row, "id", "")?, phase: field(row, "phase", "")?,
+            runtime: field(row, "runtime", "lua")?, input: field(row, "input", "")?,
+            output: field(row, "output", "")?, script_hash: task_hash(code) }
+        if scripts.len() >= 16 || !good_id(task.id) || !ids.insert(task.id.clone()) ||
+            task.runtime != "lua" || code.is_empty() || code.len() > 16_384 ||
+            task.phase != "prepare" && task.phase != "post" || task.phase == "post" && task.output.contains("/") {
+            fail invalid_task()
+        }
+        managed_path(task.input)?
+        managed_path(task.output)?
+        if task.phase == "prepare" && (!outputs.insert(filename_key(task.output)?) || task.output == TEMPLATE_FILE) {
+            fail invalid_task()
+        }
+        scripts.push(Script { task: move task, code: move code })
+    }
+    for script in scripts {
+        if script.task.phase == "prepare" && outputs.contains(filename_key(script.task.input)?) { fail invalid_task() }
+    }
+    scripts
+}
+
+pub fn task_signature(pin: Pin, task: TemplateTask) -> str {
+    let spec = task.clone()
+    spec.output_blob = ""
+    let source = pin.source.clone()
+    source.selector = ""
+    source.version = ""
+    task_hash("afterborn-lua-v1\0${std.json.encode(source)}\0${pin.revision}\0${pin.recipe_blob}\0${std.json.encode(pin.answers)}\0${std.json.encode(spec)}")
+}
+
+pub fn preparation_approval(root: str, pin: Pin, task: TemplateTask) -> str {
+    task_hash("prepare-v1\0$root\0${task_signature(pin, task)}")
+}
+
+pub fn review_tasks(root: str, pins: Vec<Pin>) -> Vec<TaskReview> {
+    let out: Vec<TaskReview> = []
+    for pin in pins {
+        for task in pin.tasks {
+            let state = if task.phase == "post" { "deferred" } else if task.output_blob.is_empty() { "required" } else { "prepared" }
+            let grant = if state == "required" { preparation_approval(root, pin, task) } else { "" }
+            out.push(TaskReview { source: pin.source.id.clone(), task: task.clone(), state: move state, approval: move grant, revision: pin.revision.clone() })
+        }
+    }
+    out
+}
+
+pub fn needs_preparation(tasks: Vec<TaskReview>) -> bool {
+    for row in tasks { if row.state == "required" { return true } }
+    false
+}
+
+pub fn has_prepared(tasks: Vec<TaskReview>) -> bool {
+    for row in tasks { if row.state == "prepared" { return true } }
+    false
+}
+
+pub fn TaskReview.describe(row: TaskReview) -> str {
+    let task = row.task.clone()
+    let line = "${row.source}/${task.id}  ${task.phase}  ${row.state}  lua in isolated memory\n    read ${quote(task.input)} → write ${quote(task.output)}\n    script SHA-256  ${task.script_hash}"
+    if !row.revision.is_empty() { line.push("\n    revision  ${row.revision}") }
+    if !row.head.is_empty() { line.push("\n    project   ${row.head}") }
+    if !row.destination.is_empty() { line.push("\n    publish  ${quote(row.destination)}") }
+    if !row.approval.is_empty() { line.push("\n    approval  ${row.approval}") }
+    line
+}
+
+pub fn task_size(text: str) fails { Fault } {
+    if text.len() > 262_144 || text.contains("\0") { fail invalid_task() }
+}
+
+pub fn task_review_needed() -> Fault {
+    problem(5, "TASK_REVIEW", "Inspect a fresh --dry-run preview including prepared outputs. Pass its --review ID to authorize that exact result.")
+}
+
+pub fn task_review_changed(old: Pin, next: Pin) -> bool {
+    if old.tasks != next.tasks { return true }
+    for task in next.tasks {
+        if task.phase == "prepare" && task_signature(old, task) != task_signature(next, task) { return true }
+    }
+    false
+}
+
+pub fn task_declarations_changed(old: Pin, scripts: Vec<Script>) -> bool {
+    if old.tasks.len() != scripts.len() { return true }
+    for i in 0..scripts.len() {
+        if scripts[i].task.phase == "prepare" || old.tasks[i] != scripts[i].task { return true }
+    }
+    false
+}

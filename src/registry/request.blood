@@ -1,0 +1,131 @@
+namespace afterborn
+
+pub struct Discovery {
+    provider: str,
+    host: str,
+    query: str,
+    workspace: str = "",
+    project: str = "",
+    limit: u64 = 25,
+    ca: str = "",
+}
+
+pub fn provider_error() -> Fault {
+    problem(6, "PROVIDER_RESPONSE", "This endpoint returned an unsupported repository listing. Check the API host and version or use the clone URL directly.")
+}
+
+pub fn search_usage() -> Fault {
+    usage("Run afterborn search QUERY --provider NAME. See afterborn guide discovery for supported hosts, workspace names and authentication.")
+}
+
+priv fn printable(value: str, max: u64) -> bool {
+    if value.trim().is_empty() || value.len() > max { return false }
+    for c in value.chars() { if c < ' ' || c == '\u{7f}' { return false } }
+    true
+}
+
+pub fn query_part(value: str) -> str {
+    let encoded = ""
+    std.url.encode_component(mut encoded, value)
+    encoded
+}
+
+priv fn component(value: str) -> str fails { Fault } {
+    if !printable(value, 128) || value == "." || value == ".." || value.contains("/") || value.contains("\\") { fail search_usage() }
+    query_part(value)
+}
+
+priv fn default_host(provider: str) -> str fails { Fault } {
+    match provider {
+        "github" => "https://api.github.com",
+        "gitlab" => "https://gitlab.com",
+        "codeberg" => "https://codeberg.org",
+        "azure" => "https://dev.azure.com",
+        "bitbucket" => "https://api.bitbucket.org",
+        "bitbucket-dc" | "gitea" | "forgejo" => "",
+        _ => fail search_usage(),
+    }
+}
+
+pub fn discovery_input(q: Request) -> Discovery fails { Fault } {
+    if q.has("--registry") { fail search_usage() }
+    if q.offline() {
+        fail problem(6, "DISCOVERY_OFFLINE", "Provider search requires a live endpoint. Search a local catalog or use a known source with --offline.")
+    }
+    let provider = q.value("--provider")
+    let base = default_host(provider)?
+    let host = if q.has("--host") { q.value("--host") } else { base.clone() }
+    if host.ends_with("/") { host = host[0..host.len()-1].clone() }
+    let invalid = problem(2, "PROVIDER_HOST", "Choose an HTTPS API origin without credentials, query or fragment. Run afterborn guide discovery.")
+    if !host.starts_with("https://") || host.ends_with("/") || host.len() > 2048 { fail invalid }
+    let protocol = transport("$host/repositories") catch { _ => fail invalid }
+    if protocol != "https" { fail invalid }
+    let url = std.url.parse(host) catch { _ => fail invalid }
+    if provider == "github" && std.text.ascii_lower_str(url.host) == "api.github.com" &&
+        (url.port ?? 443) == 443 && (url.path == "/" || url.path.is_empty()) { host = "https://api.github.com" }
+    if (provider == "bitbucket" || provider == "azure") != q.has("--workspace") ||
+        (provider == "azure") != q.has("--project") { fail search_usage() }
+    let query = q.word(0).trim()
+    if !printable(query, 256) { fail search_usage() }
+    let limit = std.num.parse_u64(if q.has("--limit") { q.value("--limit") } else { "25" }) catch { _ => fail search_usage() }
+    if limit == 0 || limit > 100 { fail usage("Select --limit 1 to 100.") }
+    Discovery { provider, host, query: query.clone(), limit, ca: q.value("--ca-file"),
+        workspace: if q.has("--workspace") { component(q.value("--workspace"))? } else { "" },
+        project: if q.has("--project") { component(q.value("--project"))? } else { "" } }
+}
+
+pub fn Discovery.endpoint(d: Discovery, page: u64, offset: u64) -> str {
+    let query = query_part(d.query)
+    let size = std.num.min(d.limit, 50)
+    let host = d.host.clone()
+    match d.provider {
+        "github" => {
+            let api = if host == "https://api.github.com" || host.ends_with("/api/v3") { host.clone() } else { "$host/api/v3" }
+            "$api/search/repositories?q=$query&per_page=$size&page=$page"
+        },
+        "gitlab" => "$host/api/v4/projects?search=$query&per_page=$size&page=$page",
+        "bitbucket" => {
+            let filter = query_part("name ~ ${quote(d.query)}")
+            "$host/2.0/repositories/${d.workspace}?q=$filter&pagelen=$size&page=$page"
+        },
+        "bitbucket-dc" => "$host/rest/api/latest/repos?name=$query&limit=$size&start=$offset",
+        "azure" => "$host/${d.workspace}/${d.project}/_apis/git/repositories?api-version=7.1",
+        _ => "$host/api/v1/repos/search?q=$query&limit=$size&page=$page",
+    }
+}
+
+pub fn provider_token_error() -> Fault {
+    problem(2, "PROVIDER_INPUT", "Pipe a single nonempty API token to --token-stdin. Keep credentials out of URLs and command arguments.")
+}
+
+pub fn discovery_header(provider: str, token: str) -> ProviderHeader fails { Fault } {
+    if token.is_empty() || token.len() > 8192 { fail provider_token_error() }
+    for c in token.chars() { if c < '!' || c > '~' { fail provider_token_error() } }
+    match provider {
+        "gitlab" => ProviderHeader { name: "PRIVATE-TOKEN", value: token.clone() },
+        "gitea" | "forgejo" | "codeberg" => ProviderHeader { name: "Authorization", value: "token $token" },
+        _ => ProviderHeader { name: "Authorization", value: "Bearer $token" },
+    }
+}
+
+pub fn search_command(q: Request) -> Reply needs { std.sys.Host, SecureHttp, std.os.Libc } fails { Fault } {
+    if !q.has("--provider") {
+        for key in ["--host", "--project", "--workspace", "--limit", "--ca-file", "--token-stdin"] {
+            if q.has(key) { fail search_usage() }
+        }
+        return registry_command(q)?
+    }
+    let d = discovery_input(q)?
+    let header = ProviderHeader {}
+    let secret = ""
+    if q.has("--token-stdin") {
+        if std.sys.Stdio.is_tty(0) { fail provider_token_error() }
+        let buffer = std.sys.Stdio.read_all_bytes(8194) catch { _ => fail provider_token_error() }
+        let token = std.text.from_utf8(std.bytes.Bytes.into_vec(move buffer)) catch { _ => fail provider_token_error() }
+        secret = token.trim().clone()
+        header = discovery_header(d.provider, secret)?
+    }
+    provide { ProviderTransport(move header, d.ca.clone(), q.has("--host")) } {
+        discover(d,secret)?
+    }
+}

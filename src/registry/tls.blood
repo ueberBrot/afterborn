@@ -1,0 +1,256 @@
+namespace afterborn
+
+@derive(Copy) @repr(transparent)
+priv struct ClientMethod { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+priv struct ClientConfig { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+priv struct SecureSocket { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+priv struct PeerIdentity { priv raw: u64 }
+
+pub shareable extern service SecureHttp {
+    fn method() -> Option<ClientMethod> = "TLS_client_method";
+    fn config(method: ClientMethod) -> Option<ClientConfig> = "SSL_CTX_new";
+    fn free_config(config: ClientConfig) = "SSL_CTX_free";
+    fn trust(config: ClientConfig, @ptr file: [u8]) -> i32 = "SSL_CTX_load_verify_file";
+    fn defaults(config: ClientConfig) -> i32 = "SSL_CTX_set_default_verify_paths";
+    fn verify(config: ClientConfig, mode: i32, callback: u64) = "SSL_CTX_set_verify";
+    fn setting(config: ClientConfig, op: i32, value: i64, ptr: u64) -> i64 = "SSL_CTX_ctrl";
+    fn create(config: ClientConfig) -> Option<SecureSocket> = "SSL_new";
+    fn free(socket: SecureSocket) = "SSL_free";
+    fn attach(socket: SecureSocket, fd: i32) -> i32 = "SSL_set_fd";
+    fn server_name(socket: SecureSocket, op: i32, kind: i64, @ptr name: [u8]) -> i64 = "SSL_ctrl";
+    fn peer(socket: SecureSocket) -> Option<PeerIdentity> = "SSL_get0_param";
+    fn ip(peer: PeerIdentity, @ptr address: [u8]) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc";
+    fn host_flags(peer: PeerIdentity, flags: u32) = "X509_VERIFY_PARAM_set_hostflags";
+    fn host(socket: SecureSocket, @ptr name: [u8]) -> i32 = "SSL_set1_host";
+    fn clear() = "ERR_clear_error";
+    fn connect(socket: SecureSocket) -> i32 = "SSL_connect";
+    fn verified(socket: SecureSocket) -> i64 = "SSL_get_verify_result";
+    fn read(socket: SecureSocket, @ptr mut buffer: [u8], length: i32) -> i32 = "SSL_read";
+    fn write(socket: SecureSocket, @ptr buffer: [u8], length: i32) -> i32 = "SSL_write";
+    fn error(socket: SecureSocket, result: i32) -> i32 = "SSL_get_error";
+}
+
+priv fn tls_error() -> http.ClientError {
+    .Request { method: .Get, url: "", kind: .Tls { kind: .Handshake, detail: "HTTPS handshake or transport failed" } }
+}
+
+priv const SSL_VERIFY_PEER: i32 = 1
+priv const SSL_SET_MIN_VERSION: i32 = 123
+priv const SSL_MODE: i32 = 33
+priv const SSL_MOVING_BUFFER: i64 = 2
+priv const TLS_1_2: i64 = 771
+priv const SSL_SET_SNI: i32 = 55
+priv const NO_PARTIAL_WILDCARDS: u32 = 4
+
+priv struct Trust { path: str, system: bool }
+
+priv fn secure_socket(fd: i32, server: str, ca: Trust) -> SecureSocket
+    needs { SecureHttp } fails { http.ClientError } {
+    if server.is_empty() || server.contains("\0") || ca.path.contains("\0") { fail tls_error() }
+    SecureHttp.clear()
+    let .Some(method) = SecureHttp.method() else { fail tls_error() }
+    let .Some(config) = SecureHttp.config(method) else { fail tls_error() }
+    defer SecureHttp.free_config(config)
+    SecureHttp.verify(config, SSL_VERIFY_PEER, 0)
+    if SecureHttp.setting(config, SSL_SET_MIN_VERSION, TLS_1_2, 0) != 1 { fail tls_error() }
+    let _ = SecureHttp.setting(config, SSL_MODE, SSL_MOVING_BUFFER, 0)
+    if ca.system && SecureHttp.defaults(config) != 1 { fail tls_error() }
+    if !ca.path.is_empty() && SecureHttp.trust(config, "${ca.path}\0") != 1 { fail tls_error() }
+    if !ca.system && ca.path.is_empty() { fail tls_error() }
+    let .Some(socket) = SecureHttp.create(config) else { fail tls_error() }
+    errdefer SecureHttp.free(socket)
+    let .Some(identity) = SecureHttp.peer(socket) else { fail tls_error() }
+    if http.parse_ip(server).is_some() {
+        if SecureHttp.ip(identity, "$server\0") != 1 { fail tls_error() }
+    } else {
+        SecureHttp.host_flags(identity, NO_PARTIAL_WILDCARDS)
+        if SecureHttp.server_name(socket, SSL_SET_SNI, 0, "$server\0") != 1 ||
+            SecureHttp.host(socket, "$server\0") != 1 { fail tls_error() }
+    }
+    if SecureHttp.attach(socket, fd) != 1 { fail tls_error() }
+    socket
+}
+
+priv const WANT_READ: i32 = 2
+priv const WANT_WRITE: i32 = 3
+priv const CLEAN_CLOSE: i32 = 6
+
+priv struct Channel {
+    socket: Option<SecureSocket> = .None,
+    fd: i32 = -1,
+    server: str = "",
+    ready: bool = false,
+    until: u64 = 0,
+}
+
+priv fn Channel.start(mut channel: Channel, raw: u64, config: http.TlsConnectConfig, ca: Trust)
+    needs { SecureHttp, std.sys.Net, std.sys.Clock } fails { http.ClientError } {
+    if channel.socket.is_some() || raw > 2_147_483_647 || config.alpn_h2 { fail tls_error() }
+    let fd = std.os.from_raw(raw.to_i32())
+    let result = try std.sys.Net.set_nonblocking(fd, true)
+    let number = std.os.into_raw(move fd)
+    if result.is_err() { fail tls_error() }
+    let socket = secure_socket(number, config.server_name, ca)?
+    channel.socket = .Some(move socket)
+    channel.fd = number
+    channel.server = config.server_name.clone()
+    let ms = if config.timeout_ms == 0 { 8000 } else { std.num.min(config.timeout_ms, 8000) }
+    channel.until = std.sys.Clock.now() + ms * 1_000_000
+}
+
+priv fn Channel.release(mut channel: Channel) needs { SecureHttp } {
+    if channel.socket is .Some(socket) { SecureHttp.free(socket) }
+    channel.socket = .None
+}
+
+priv fn close_channel(state: std.sync.Mutex<Channel>) needs { SecureHttp, std.sys.Net } {
+    state.with { mut channel =>
+        if channel.socket.is_some() {
+            channel.release()
+            std.sys.Net.close(std.os.from_raw(channel.fd)) ?? ()
+        }
+    }
+}
+
+priv fn check_discovery_signals(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { http.ClientError } {
+    let interrupt = std.sys.Signals.try_recv(signals) catch { _ => fail tls_error() }
+    if std.tasks.scope_cancelled() || interrupt.is_some() {
+        fail http.ClientError.Request { method: .Get, url: "", kind: .Cancelled }
+    }
+}
+
+priv fn wait_ready(fd: i32, why: i32, until: u64, signals: std.sys.SignalWatcher) -> bool
+    needs { std.os.Libc, std.sys.Clock, std.sys.Signals } fails { http.ClientError } {
+    if why != WANT_READ && why != WANT_WRITE { fail tls_error() }
+    let interest = if why == WANT_READ { std.os.POLLIN } else { std.os.POLLOUT }
+    loop {
+        check_discovery_signals(signals)?
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let ms = std.num.min(50, (until - now + 999_999) / 1_000_000)
+        let ready = std.os.poll_batch(fd, interest)
+        let count = std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), ms.to_i32()) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            _ => fail tls_error(),
+        }
+        if count > 0 { return true }
+    }
+}
+
+priv fn until_ns(timeout: Option<u64>) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + std.num.min(20_000_000_000, timeout ?? 20_000_000_000)
+}
+
+priv fn Channel.handshake(mut channel: Channel, timeout: Option<u64>, signals: std.sys.SignalWatcher)
+    -> Option<http.TlsAlpn> needs { SecureHttp, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { http.ClientError } {
+    let .Some(socket) = channel.socket else { fail tls_error() }
+    if channel.ready { return .Some(.Http11) }
+    let until = std.num.min(until_ns(timeout), channel.until)
+    check_discovery_signals(signals)?
+    loop {
+        SecureHttp.clear()
+        let result = SecureHttp.connect(socket)
+        if result == 1 {
+            if SecureHttp.verified(socket) != 0 { fail tls_error() }
+            channel.ready = true
+            return .Some(.Http11)
+        }
+        let why = SecureHttp.error(socket, result)
+        if !wait_ready(channel.fd, why, until, signals)? {
+            if std.sys.Clock.now() >= channel.until {
+                fail http.ClientError.Request { method: .Get, url: "", kind: .Timeout { phase: .Connect } }
+            }
+            return .None
+        }
+    }
+}
+
+priv fn Channel.read(channel: Channel, max: u64, timeout: Option<u64>, signals: std.sys.SignalWatcher)
+    -> Option<Vec<u8>> needs { SecureHttp, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { http.ClientError } {
+    let .Some(socket) = channel.socket else { fail tls_error() }
+    if !channel.ready { fail tls_error() }
+    check_discovery_signals(signals)?
+    if max == 0 { return .Some([]) }
+    let until = until_ns(timeout)
+    let size = std.num.min(max, 65_536)
+    let bytes: Vec<u8> = []
+    bytes.resize_u8(size, 0)
+    loop {
+        SecureHttp.clear()
+        let count = SecureHttp.read(socket, mut bytes, size.to_i32())
+        if count > 0 {
+            bytes.truncate(count.to_u64())
+            return .Some(move bytes)
+        }
+        let why = SecureHttp.error(socket, count)
+        if why == CLEAN_CLOSE { return .Some([]) }
+        if !wait_ready(channel.fd, why, until, signals)? { return .None }
+    }
+}
+
+priv fn Channel.write(channel: Channel, data: [u8], timeout: Option<u64>, signals: std.sys.SignalWatcher)
+    -> Option<u64> needs { SecureHttp, std.os.Libc, std.sys.Clock, std.sys.Signals } fails { http.ClientError } {
+    let .Some(socket) = channel.socket else { fail tls_error() }
+    if !channel.ready { fail tls_error() }
+    check_discovery_signals(signals)?
+    if data.is_empty() { return .Some(0) }
+    let until = until_ns(timeout)
+    loop {
+        SecureHttp.clear()
+        let count = SecureHttp.write(socket, data, std.num.min(65_536, data.len()).to_i32())
+        if count > 0 { return .Some(count.to_u64()) }
+        let why = SecureHttp.error(socket, count)
+        if !wait_ready(channel.fd, why, until, signals)? { return .None }
+    }
+}
+
+priv layer VerifiedTls(move ca: Trust, signals: std.sys.SignalWatcher): http.Tls
+    needs { SecureHttp, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Signals } {
+    let state: std.sync.Mutex<Channel> = std.sync.Mutex.new<Channel>(Channel {})
+    let cap: http.TlsMintCap = http.TlsIssuer.next()
+    defer close_channel(state)
+
+    fn connect(fd: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        state.with { mut channel => try {
+            channel.start(fd, config, ca)?
+            errdefer channel.release()
+            let _ = channel.handshake(.None, signals)?
+        } }?
+        http.TlsOpened { stream: http.TlsStream.mint(cap, 0, 1), alpn: .Http11 }
+    }
+
+    fn connect_start(fd: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        state.with { mut channel => try { channel.start(fd, config, ca)? } }?
+        http.TlsStream.mint(cap, 0, 1)
+    }
+
+    fn handshake_within(s: http.TlsStream, timeout: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        if http.TlsStream.parts(cap, s).is_none() { fail tls_error() }
+        state.with { mut channel => try { channel.handshake(timeout, signals)? } }?
+    }
+
+    fn read_within(s: http.TlsStream, max: u64, timeout: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        if http.TlsStream.parts(cap, s).is_none() { fail tls_error() }
+        state.with { mut channel => try { channel.read(max, timeout, signals)? } }?
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        if http.TlsStream.parts(cap, s).is_none() { fail tls_error() }
+        state.with { mut channel => try { channel.write(data, timeout, signals)? } }?
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        if http.TlsStream.parts(cap, s).is_none() { fail tls_error() }
+        state.with { mut channel => try {
+            if !channel.ready { fail tls_error() }
+            http.TlsPeerInfo { server_name: channel.server.clone(), alpn: .Http11 }
+        } }?
+    }
+
+    fn close(move s: http.TlsStream) {
+        if http.TlsStream.unpack(cap, move s).is_some() { close_channel(state) }
+    }
+}

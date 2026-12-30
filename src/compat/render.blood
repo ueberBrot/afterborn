@@ -1,0 +1,205 @@
+namespace afterborn
+
+priv struct ImportScope {
+    cookie: bool,
+    kinds: Map<str, str> = Map.new(),
+    loops: Vec<str> = [],
+}
+
+priv fn ImportScope.variable(scope: ImportScope, raw: str) -> str fails { Fault } {
+    let name = raw.trim()
+    if scope.cookie {
+        name = std.text.strip_prefix(name, "cookiecutter.") catch { _ => fail unsupported_template("global variables") }
+    }
+    if !variable_name(name) || name == "loop" && !scope.loops.is_empty() { fail unsupported_template("Jinja expression") }
+    name
+}
+
+priv fn ImportScope.condition(scope: ImportScope, raw: str) -> str fails { Fault } {
+    let negated = raw.starts_with("not ")
+    let key = if negated { raw[4..raw.len()].clone() } else { raw.clone() }
+    let variable = scope.variable(key)?
+    if scope.kinds.lookup(variable) != .Some("boolean") { fail unsupported_template("expected a boolean condition") }
+    if negated { "!$variable" } else { variable }
+}
+
+priv fn ImportScope.begin_loop(mut scope: ImportScope, raw: str) -> str fails { Fault } {
+    let fields = raw.split(" in ")
+    if fields.len() != 2 || scope.cookie { fail unsupported_template("expected a Copier list loop") }
+    let alias = fields[0].trim()
+    let variable = scope.variable(fields[1])?
+    if !variable_name(alias) || alias == "loop" || scope.kinds.contains(alias) || scope.loops.contains(alias) ||
+        scope.kinds.lookup(variable) != .Some("list") {
+        fail unsupported_template("ambiguous loop variable or unknown list")
+    }
+    scope.loops.push(alias.clone())
+    "$alias in $variable"
+}
+
+priv fn translate_jinja(text: str, cookie: bool, questions: Vec<Question> = [], content: bool = false) -> str fails { Fault } {
+    if text.contains("{#") || text.contains("\\{{") || text.contains("\\{%") { fail unsupported_template("Jinja comments or escapes") }
+    let blocks = text.contains("{%")
+    if !blocks && !text.contains("{{") { return text.clone() }
+    let scope = ImportScope { cookie }
+    if blocks && !content { fail unsupported_template("Jinja block outside file contents") }
+    for q in questions { scope.kinds.insert(q.key.clone(), q.kind.clone()) }
+    let parts = tokens(text) catch { err => {
+        if err.code == "RENDER_LIMIT" { fail err }
+        fail unsupported_template("unsupported or unbalanced Jinja syntax")
+    } }
+    let result = ""
+    for part in parts {
+        match part.kind {
+            "text" => result.push(part.body),
+            "if" => result.push("{% if ${scope.condition(part.body)?} %}"),
+            "for" => result.push("{% for ${scope.begin_loop(part.body)?} %}"),
+            "else" | "endif" => result.push("{% ${part.kind} %}"),
+            "endfor" => {
+                let _ = scope.loops.pop() catch { _ => fail invalid_template() }
+                result.push("{% endfor %}")
+            }
+            "value" => {
+                let fields = part.body.split("|")
+                let variable = scope.variable(fields[0])?
+                if !scope.loops.contains(variable) && !scope.kinds.contains(variable) { fail unsupported_template("unknown Jinja variable") }
+                if scope.kinds.lookup(variable) == .Some("list") { fail unsupported_template("list used as a scalar") }
+                result.push("{{ $variable")
+                for i in 1..fields.len() {
+                    let filter = fields[i].trim()
+                    if filter != "lower" && filter != "upper" && filter != "trim" { fail unsupported_template("Jinja filter") }
+                    result.push("|$filter")
+                }
+                result.push(" }}")
+            }
+            _ => fail unsupported_template("Jinja statement"),
+        }
+    }
+    result
+}
+
+priv fn copier_default_ignore(path: str) -> bool {
+    for part in path.split("/") {
+        if part == "copier.yml" || part == "copier.yaml" || part == "__pycache__" ||
+            part == ".DS_Store" || part == ".svn" || part.starts_with("~") || part.ends_with(".pyo") ||
+            part.ends_with(".pyc") { return true }
+    }
+    false
+}
+
+priv fn cookie_root(files: Vec<Blob>) -> str fails { Fault } {
+    let root = ""
+    for file in files {
+        let first = std.text.splitn(file.path, "/", 2)
+        if first.len() < 2 || !first[0].contains("{{") || !first[0].contains("cookiecutter") { continue }
+        if !root.is_empty() && root != first[0] { fail unsupported_template("multiple Cookiecutter project roots") }
+        root = first[0].clone()
+    }
+    if root.is_empty() { fail problem(2, "TEMPLATE_MISSING", "Select a template with one variable-named Cookiecutter directory.") }
+    root
+}
+
+priv fn matches_import_path(path: str, paths: Vec<str>) -> bool {
+    for pattern in paths { if path == pattern || path.starts_with("$pattern/") { return true } }
+    false
+}
+
+priv fn Imported.take_input(mut doc: Imported, file: Blob, name: str, inspect: bool) fails { Fault } {
+    let path = name.clone()
+    let render = doc.cookie || name.ends_with(doc.report.suffix)
+    if !doc.cookie && render { path = name[0..name.len()-doc.report.suffix.len()].clone() }
+    if !doc.cookie && doc.report.root == "." && copier_default_ignore(path) { return }
+    if file.mode == "120000" { fail unsupported_template("template symlinks") }
+    let literal = matches_import_path(path, doc.literal)
+    let item = file.clone()
+    item.path = if literal { path.clone() } else { translate_jinja(path, doc.cookie, doc.questions)? }
+    if render && !literal {
+        if std.bytes.find_byte_opt(file.bytes, 0).is_some() {
+            if !doc.cookie { fail unsupported_template("binary template suffix") }
+        } else {
+            if inspect { let _ = translated_content(item, doc)? }
+            let _ = doc.rendered.insert(item.origin.clone())
+        }
+    }
+    doc.files.push(move item)
+}
+
+priv fn translated_content(file: Blob, doc: Imported, pinned: bool = false) -> str fails { Fault } {
+    let text = text_input(file)?
+    let translated = translate_jinja(text, doc.cookie, doc.questions, true)?
+    if doc.cookie {
+        if text.contains("\r") {
+            let rest = std.text.replace(text, "\r\n", "")
+            if rest.contains("\r") || !pinned && rest.contains("\n") { fail unsupported_template("mixed newlines") }
+        }
+        return translated
+    }
+    std.text.replace(std.text.replace(translated, "\r\n", "\n"), "\r", "\n")
+}
+
+priv fn collect_inputs(mut doc: Imported, files: Vec<Blob>, skip: Vec<str>, inspect: bool) fails { Fault } {
+    if doc.cookie {
+        doc.report.root = cookie_root(files)?
+        let translated = try translate_jinja(doc.report.root, true, doc.questions)
+        if translated.is_err() { doc.unsupported("Cookiecutter root expression") }
+    }
+    let names: Set<str> = Set.new()
+    if !doc.cookie { for file in files { let _ = names.insert(file.path.clone()) } }
+    let prefix = if doc.report.root == "." { "" } else { "${doc.report.root}/" }
+    for file in files {
+        if !file.path.starts_with(prefix) { continue }
+        let name = file.path[prefix.len()..file.path.len()].clone()
+        if !doc.cookie && names.contains("${file.path}${doc.report.suffix}") { continue }
+        if !doc.cookie && prefix.is_empty() && (name == "copier.yaml" || name == "copier.yml") { continue }
+        if !doc.cookie && !skip.is_empty() && name.ends_with(doc.report.suffix) {
+            let target = name[0..name.len()-doc.report.suffix.len()].clone()
+            if target.starts_with("{{") && target.ends_with("}}") &&
+                target[2..target.len()-2].trim() == "_copier_conf.answers_file" { continue }
+        }
+        doc.take_input(file, name, inspect) catch {
+            Fault { code: "UNSUPPORTED_TEMPLATE", message, .. } => doc.unsupported("${file.path} ($message)"),
+            err => fail err,
+        }
+    }
+    if doc.files.is_empty() && doc.report.native { fail invalid_template() }
+}
+
+pub fn render_import(files: Vec<Blob>, mut pin: Pin, opts: RenderOptions) -> Vec<Blob>
+    needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let doc = import_template(files, pin.source.renderer, pin.source.skip, false)?
+    if !doc.report.native { fail unsupported_template(std.text.join(doc.report.requirements, ", ")) }
+    if !pin.source.version.is_empty() { fail unsupported_template("version selection. Choose an exact --ref") }
+    let replay = opts.replays_revision(pin)
+    if !replay && !doc.choice_requirement.is_empty() { fail unsupported_template(doc.choice_requirement) }
+    let budget = Budget {}
+    let resolved = resolve_answers(pin.source, doc.questions, opts.previous, opts.inputs, mut budget)?
+    let pinned = replay && (if opts.base is .Some(old) { old.answers == resolved.answers } else { pin.answers == resolved.answers })
+    if replay && !pinned && !doc.choice_requirement.is_empty() { fail unsupported_template(doc.choice_requirement) }
+    pin.answers = resolved.answers.clone()
+    if doc.cookie {
+        let root = expand_text(translate_jinja(doc.report.root, true, doc.questions)?, resolved.context, mut budget)?
+        relative_path(root)?
+        if root.contains("/") { fail unsafe_path() }
+    }
+    let output: Vec<Blob> = []
+    let remaining: u64 = 268_435_456
+    for item in doc.files {
+        let blob = item.clone()
+        if !matches_import_path(item.path, doc.literal) { blob.path = expand_text(item.path, resolved.context, mut budget)? }
+        managed_path(blob.path)?
+        if !doc.cookie && doc.report.root == "." && copier_default_ignore(blob.path) { continue }
+        if matches_import_path(blob.path, pin.source.skip) { continue }
+        if doc.rendered.contains(item.origin) {
+            let rendered = try { expand_text(translated_content(item, doc, pinned)?, resolved.context, mut budget)? } catch {
+                Fault { code: "UNSUPPORTED_TEMPLATE", message, .. } => fail unsupported_template("${item.origin} ($message)"),
+                err => fail err,
+            }
+            blob.bytes = std.bytes.of_str(rendered)
+        }
+        if blob.bytes.len() > remaining { fail expansion_limit() }
+        remaining -= blob.bytes.len()
+        output.push(move blob)
+    }
+    output.sort_by() { a, b => a.path.cmp(b.path) }
+    validate_links(output)?
+    output
+}

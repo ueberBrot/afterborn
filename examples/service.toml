@@ -1,0 +1,22 @@
+format = 1
+exclude = ["docs/internal/**", ".env", ".gitlab-ci.yml"]
+
+[questions.service_name]
+pattern = "^[a-z][a-z0-9-]{1,47}$"
+
+[questions.include_metrics]
+type = "boolean"
+default = true
+
+[[replace]]
+paths = ["service.conf"]
+literal = "example-service"
+value = "{{ service_name }}"
+
+[[rename]]
+from = "src/example-service"
+to = "src/{{ service_name }}"
+
+[[include]]
+paths = ["metrics/**"]
+when = "include_metrics"

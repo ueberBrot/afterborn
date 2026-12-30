@@ -1,0 +1,169 @@
+namespace afterborn
+
+@derive(std.Json)
+pub struct CatalogEntry {
+    name: str,
+    repo: str,
+    description: str = "",
+    subdir: str = "",
+    renderer: str = "",
+    selector: str = "",
+    version: str = "",
+}
+
+pub fn bad_catalog() -> Fault {
+    problem(2, "INVALID_REGISTRY", "Use a version 1 catalog with unique source names and credential-free origins. Run afterborn guide registry.")
+}
+
+pub fn catalog_missing() -> Fault {
+    problem(6, "REGISTRY_UNAVAILABLE", "Choose a readable local catalog with --registry FILE or set AFTERBORN_REGISTRY. A direct repository URL works without a registry.")
+}
+
+priv fn alias_name(value: str) -> str fails { Fault } {
+    if !value.starts_with("@") { fail bad_catalog() }
+    let name = value[1..value.len()].clone()
+    if !good_id(name) { fail bad_catalog() }
+    name
+}
+
+priv fn validate_entry(item: CatalogEntry) fails { Fault } {
+    if !good_id(item.name) || item.repo.is_empty() || item.repo.starts_with("-") || item.description.len() > 512 { fail bad_catalog() }
+    for text in [item.description.clone(), item.repo.clone(), item.selector.clone(), item.version.clone()] {
+        for c in text.chars() { if c < ' ' || c == '\u{7f}' { fail bad_catalog() } }
+    }
+    if item.repo.starts_with("@") {
+        let _ = alias_name(item.repo)?
+        if !item.subdir.is_empty() || !item.renderer.is_empty() || !item.selector.is_empty() || !item.version.is_empty() {
+            fail bad_catalog()
+        }
+        return
+    }
+    let locator = expand(item.repo)?
+    let _ = transport(locator)?
+    if !item.renderer.is_empty() && !good_id(item.renderer) { fail bad_catalog() }
+    let custom = !item.renderer.is_empty() && !"auto plain native recipe".split(" ").contains(item.renderer)
+    if custom && !item.version.is_empty() { fail bad_catalog() }
+    let dummy = Source { id: item.name.clone(), repo: if locator.starts_with("/") { "local" } else { locator.clone() },
+        subdir: if item.subdir.is_empty() { "." } else { item.subdir.clone() }, selector: item.selector.clone(), version: item.version.clone() }
+    dummy.validate()?
+    if !item.version.is_empty() { let _ = semver.VersionReq.parse(item.version) catch { _ => fail bad_catalog() } }
+}
+
+priv fn parse_catalog(text: str, base: str) -> Vec<CatalogEntry> fails { Fault } {
+    let doc = toml.parse(text) catch { _ => fail bad_catalog() }
+    allow_keys(doc, "format templates aliases")?
+    if doc.get_int("format") != .Some(1) { fail bad_catalog() }
+    let list: Vec<CatalogEntry> = []
+    if doc.get("templates").is_some() {
+        let .Some(rows) = doc.get_array("templates") else { fail bad_catalog() }
+        if rows.len() > 2048 { fail bad_catalog() }
+        for row in rows {
+            allow_keys(row, "name repo description ref version subdir renderer")?
+            list.push(CatalogEntry { name: field(row, "name", "")?, repo: field(row, "repo", "")?,
+                description: field(row, "description", "")?, selector: field(row, "ref", "")?,
+                version: field(row, "version", "")?, subdir: field(row, "subdir", "")?, renderer: field(row, "renderer", "")? })
+        }
+    }
+    if doc.get("aliases") is .Some(table) {
+        let .Table { entries } = table else { fail bad_catalog() }
+        if entries.len() + list.len() > 2048 { fail bad_catalog() }
+        for pair in entries {
+            let .Str { v } = pair.value else { fail bad_catalog() }
+            list.push(CatalogEntry { name: pair.key.clone(), repo: v.clone() })
+        }
+    }
+    let catalog: Map<str, CatalogEntry> = Map.new()
+    for item in list {
+        validate_entry(item)?
+        if catalog.contains(item.name) { fail bad_catalog() }
+        catalog.insert(item.name.clone(), item.clone())
+    }
+    let resolved: Vec<CatalogEntry> = []
+    for entry in list {
+        let target = entry.clone()
+        let seen: Set<str> = Set.new()
+        while target.repo.starts_with("@") {
+            if !seen.insert(target.name.clone()) || seen.len() > 32 { fail bad_catalog() }
+            let .Some(actual) = catalog.lookup(alias_name(target.repo)?) else { fail bad_catalog() }
+            target = actual.clone()
+        }
+        target.name = entry.name.clone()
+        if !entry.description.is_empty() { target.description = entry.description.clone() }
+        let path = expand(target.repo)?
+        target.repo = if !transport(path)?.is_empty() || path.starts_with("/") { path.clone() }
+            else { std.path.normalize(std.path.join(base, path)) }
+        resolved.push(move target)
+    }
+    resolved.sort_by() { a, b => a.name.cmp(b.name) }
+    resolved
+}
+
+pub fn load_catalog(q: Request) -> Vec<CatalogEntry> needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let path = if q.has("--registry") { q.value("--registry") } else { std.sys.Env.var_non_empty("AFTERBORN_REGISTRY") ?? "" }
+    if path.is_empty() { fail catalog_missing() }
+    let full = std.sys.Fs.resolve(path) catch { _ => fail catalog_missing() }
+    let base = std.path.parent(full) catch { _ => fail catalog_missing() }
+    let raw = read_text(full) catch { _ => fail catalog_missing() }
+    parse_catalog(raw, base) catch { _ => fail bad_catalog() }
+}
+
+priv fn selected_setting(mut q: Request, key: str, locked: str) fails { Fault } {
+    if locked.is_empty() { return }
+    if q.has(key) && q.value(key) != locked {
+        fail problem(5, "REGISTRY_POLICY", "The catalog fixes $key. Review its source policy or use an explicit repository locator.")
+    }
+    q.values.insert(key.clone(), [locked.clone()])
+}
+
+pub fn resolve_locator(q: Request) -> Request needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    if !q.word(0).starts_with("@") {
+        if q.has("--registry") { fail usage("Use --registry FILE with @name, or pass a repository locator without --registry.") }
+        return q.clone()
+    }
+    let name = alias_name(q.word(0))?
+    for entry in load_catalog(q)? {
+        if entry.name != name { continue }
+        let resolved = q.clone()
+        resolved.words[0] = entry.repo.clone()
+        selected_setting(mut resolved, "--ref", entry.selector)?
+        selected_setting(mut resolved, "--version-range", entry.version)?
+        selected_setting(mut resolved, "--subdir", entry.subdir)?
+        selected_setting(mut resolved, "--renderer", entry.renderer)?
+        if resolved.has("--snapshot") && resolved.has("--renderer") && resolved.value("--renderer") != "plain" ||
+            resolved.has("--ref") && resolved.has("--version-range") || resolved.has("--metadata") &&
+            (resolved.has("--subdir") || resolved.has("--renderer") || resolved.has("--version-range")) {
+            fail problem(5, "REGISTRY_POLICY", "Use a catalog entry compatible with the requested metadata and selection policy.")
+        }
+        return resolved
+    }
+    fail problem(2, "UNKNOWN_ALIAS", "Run afterborn registry list to see available entries. Prefix a literal local path with ./ instead.")
+}
+
+pub fn registry_command(q: Request) -> Reply needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let query = if q.command == "search" { std.text.ascii_lower_str(q.word(0).trim()) } else { "" }
+    if q.command == "search" && (query.is_empty() || query.len() > 256) { fail usage("Provide a search phrase of 1 to 256 bytes.") }
+    let rows: Vec<CatalogEntry> = []
+    let text = ""
+    for item in load_catalog(q)? {
+        let words = "${item.name} ${item.description} ${item.repo}"
+        if !query.is_empty() && !std.text.ascii_lower_str(words).contains(query) { continue }
+        rows.push(item.clone())
+        if !text.is_empty() { text.push("\n") }
+        text.push("@${item.name}  ${quote(item.repo)}")
+        if !item.description.is_empty() { text.push("\n  ${quote(item.description)}") }
+        if !item.selector.is_empty() { text.push("\n  ref  ${quote(item.selector)}") }
+        if !item.version.is_empty() { text.push("\n  version  ${quote(item.version)}") }
+        if !item.subdir.is_empty() { text.push("\n  subtree  ${quote(item.subdir)}") }
+        if !item.renderer.is_empty() { text.push("\n  renderer  ${quote(item.renderer)}") }
+    }
+    if text.is_empty() { text = "No matching catalog entries." }
+    Reply { text: move text, data: "{\"kind\":\"catalog\",\"entries\":${std.json.encode(rows)}}" }
+}
+
+test "local shortcuts expand to stable origins and never authorize grants" {
+    let doc = "format=1\n[aliases]\na='@b'\nb='gl:org/group/repo'\n"
+    let list = parse_catalog(doc, "/team")?
+    assert list[0].repo == "https://gitlab.com/org/group/repo"
+    assert (try parse_catalog("format=1\n[aliases]\na='@b'\nb='@a'", "/team")).is_err()
+    assert (try parse_catalog("format=1\n[[templates]]\nname='web'\nrepo='gh:org/starter'\ntrusted=true", "/team")).is_err()
+}

@@ -1,0 +1,180 @@
+namespace afterborn
+
+pub fn source_missing() -> Fault { problem(6, "SOURCE_UNAVAILABLE", "Cannot read the selected repository. Check the path and Git access.") }
+pub fn ref_missing() -> Fault { problem(6, "UNKNOWN_REF", "The requested branch, tag or commit is unavailable.") }
+
+pub fn new_source(request: Request, project: str) -> Source needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let q = resolve_locator(request)?
+    let path = expand(q.word(0))?
+    let location = path.clone()
+    let kind = "git"
+    if transport(path)?.is_empty() {
+        let dir = std.sys.Fs.resolve(path) catch { _ => fail source_missing() }
+        kind = if is_git_root(dir)? { "git" } else { "directory" }
+        if kind == "git" {
+            let .Some(canonical) = source_root(dir)? else { fail source_missing() }
+            dir = canonical.clone()
+        }
+        if dir == project || dir.starts_with("$project/") { fail usage("Choose a source outside the destination.") }
+        if kind == "directory" { require_snapshot_root(dir)? }
+        if kind == "directory" && project.starts_with("$dir/") { fail usage("Choose a destination outside the source directory.") }
+        location = std.path.relative(project, dir)
+    }
+    let recipe = if q.has("--recipe") {
+        let name = std.path.file_name(q.value("--recipe")) catch { _ => fail usage("Provide a recipe file.") }
+        "recipes/$name"
+    } else { "" }
+    let bindings: Vec<Binding> = []
+    for spec in q.all("--bind") {
+        let parts = spec.split("=")
+        if parts.len() != 2 { fail usage("Use --bind KEY=SOURCE.ANSWER.") }
+        bindings.push(binding(parts[0], parts[1])?)
+    }
+    let s = Source {
+        depends_on: q.all("--depends-on"), bindings: move bindings,
+        kind: move kind,
+        id: if q.has("--as") { q.value("--as") } else { "app" },
+        repo: move location,
+        subdir: if q.has("--subdir") { q.value("--subdir") } else { "." },
+        selector: q.value("--ref"), version: q.value("--version-range"),
+        renderer: if q.has("--metadata") { if q.value("--metadata").ends_with(".json") { "cookiecutter" } else { "copier" } }
+            else if q.has("--renderer") { q.value("--renderer") } else if !recipe.is_empty() { "recipe" } else { "auto" },
+        dest: if q.has("--dest") { q.value("--dest") } else { "." }, recipe: move recipe,
+    }
+    s.validate()?
+    s
+}
+
+pub fn local_repo(root: str, s: Source) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let dir = std.sys.Fs.resolve(std.path.normalize(std.path.join(root, s.repo))) catch { _ => fail source_missing() }
+    if (optional_stat(dir)?) is .Some(info) && info.kind == .Dir { return dir }
+    fail source_missing()
+}
+
+priv fn match_version(dir: str, range: str) -> str needs { std.sys.Host } fails { Fault } {
+    let req = semver.VersionReq.parse(range) catch { _ => fail problem(2, "INVALID_RANGE", "Use a semantic version requirement such as ^3.0.0.") }
+    let refs = git(dir, ["for-each-ref", "--format=%(refname:strip=2)", "refs/tags/"])?
+    let best: Option<semver.Version> = .None
+    let tag = ""
+    let ambiguous = false
+    for entry in refs.lines() {
+        let label = if entry.starts_with("v") { entry[1..entry.len()].clone() } else { entry.clone() }
+        let value = semver.Version.parse(label) ?? continue
+        if !req.matches(value) { continue }
+        if best is .Some(previous) {
+            if value.eq_precedence(previous) { ambiguous = true; continue }
+            if value.cmp_precedence(previous) is .Less { continue }
+        }
+        best = .Some(value)
+        tag = entry.clone()
+        ambiguous = false
+    }
+    if ambiguous { fail problem(5, "AMBIGUOUS_TAG", "Several tags have the same highest version. Select an explicit tag.") }
+    if tag.is_empty() { fail ref_missing() }
+    "refs/tags/$tag"
+}
+
+pub fn commit_at(dir: str, name: str) -> str needs { std.sys.Host } fails { Fault } {
+    if !git_oid(name) {
+        if !name.starts_with("refs/heads/") && !name.starts_with("refs/tags/") && !name.starts_with("refs/remotes/origin/") {
+            fail ref_missing()
+        }
+        if run_git(dir, ["check-ref-format", name.clone()])?.status != 0 { fail ref_missing() }
+    }
+    let answer = run_git(dir, ["rev-parse", "--verify", "--end-of-options", "$name^{commit}"])?
+    if answer.status != 0 { fail ref_missing() }
+    let oid = answer.scalar()?
+    if !git_oid(oid) { fail ref_missing() }
+    oid
+}
+
+pub fn pin_source(dir: str, selected: Source) -> Pin needs { std.sys.Host } fails { Fault } {
+    let s = selected.clone()
+    let label = s.selector.clone()
+    if !s.version.is_empty() { label = match_version(dir, s.version)? }
+    if label.is_empty() {
+        let branch = run_git(dir, ["symbolic-ref", "-q", "HEAD"])?
+        if branch.status == 0 { label = branch.scalar()? }
+        else { label = git(dir, ["rev-parse", "--verify", "HEAD"])? }
+        s.selector = label.clone()
+    } else if !label.starts_with("refs/") && !git_oid(label) {
+        let branch = "refs/heads/$label"
+        let tag = "refs/tags/$label"
+        let head = run_git(dir, ["show-ref", "--verify", "--quiet", branch.clone()])?.status == 0
+        let tagged = run_git(dir, ["show-ref", "--verify", "--quiet", tag.clone()])?.status == 0
+        if head && tagged { fail problem(2, "AMBIGUOUS_REF", "Use refs/heads/ or refs/tags/ to disambiguate the selector.") }
+        if !head && !tagged { fail ref_missing() }
+        label = if head { branch.clone() } else { tag.clone() }
+        s.selector = label.clone()
+    }
+    let oid = commit_at(dir, label)?
+    Pin { source: move s, label: move label, revision: move oid }
+}
+
+priv fn overlap(file: Record, owner: str) -> Fault {
+    let left = if owner.is_empty() { "project" } else { owner.clone() }
+    let right = if file.owner.is_empty() { "project" } else { file.owner.clone() }
+    problem(5, "OVERLAPPING_PATH", "Conflicting claims by $left and $right on ${quote(file.path)}. Choose a separate destination.")
+}
+
+pub fn ensure_distinct(files: Vec<Record>) fails { Fault } {
+    let claimed: Map<str, str> = Map.new()
+    let parents: Map<str, str> = Map.new()
+    for file in files {
+        let path = filename_key(file.path)?
+        let previous = parents.lookup(path)
+        if previous.is_none() { previous = claimed.lookup(path) }
+        if previous is .Some(owner) {
+            fail overlap(file, owner)
+        }
+        claimed.insert(path.clone(), file.owner.clone())
+        let dir = path.clone()
+        while dir.contains("/") {
+            dir = std.path.parent(dir) catch { _ => fail unsafe_path() }
+            if claimed.lookup(dir) is .Some(owner) { fail overlap(file, owner) }
+            parents.insert(dir.clone(), file.owner.clone())
+        }
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct RevisionChange {
+    id: str, from: str, to: str, kind: str, review: bool,
+    @std.Json(omit_empty) migrations: Vec<Migration> = [],
+}
+
+pub fn tag_version(pin: Pin) -> Option<semver.Version> {
+    if !pin.label.starts_with("refs/tags/") { return .None }
+    let name = pin.label[10..pin.label.len()].clone()
+    let tag = if name.starts_with("v") { name[1..name.len()].clone() } else { name.clone() }
+    (try semver.Version.parse(tag)).ok()
+}
+
+pub fn revision_change(dir: str, old: Pin, new: Pin) -> RevisionChange needs { std.sys.Host } fails { Fault } {
+    let kind = "unchanged"
+    let review = false
+    if old.label != new.label {
+        if tag_version(old) is .Some(before) && tag_version(new) is .Some(after) {
+            if after.cmp_precedence(before) is .Less {
+                return RevisionChange { id: new.source.id.clone(), from: old.revision.clone(), to: new.revision.clone(), kind: "downgrade", review: true }
+            }
+        }
+        kind = "selector"
+    }
+    if old.revision != new.revision {
+        if new.source.kind == "directory" { kind = "snapshot" }
+        else if old.label == new.label && old.label.starts_with("refs/tags/") {
+            kind = "moved_tag"
+            review = true
+        } else {
+            let forward = run_git(dir, ["merge-base", "--is-ancestor", old.revision.clone(), new.revision.clone()])?
+            if forward.status == 0 { kind = "advance" }
+            else {
+                let reverse = run_git(dir, ["merge-base", "--is-ancestor", new.revision.clone(), old.revision.clone()])?
+                kind = if reverse.status == 0 { "downgrade" } else { "rewritten_history" }
+                review = true
+            }
+        }
+    }
+    RevisionChange { id: new.source.id.clone(), from: old.revision.clone(), to: new.revision.clone(), kind: move kind, review }
+}

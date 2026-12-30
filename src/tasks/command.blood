@@ -1,0 +1,109 @@
+namespace afterborn
+
+priv fn task_args() -> Fault {
+    usage("Run afterborn guide tasks for preparation, status, report and acknowledgement commands.")
+}
+
+priv fn allowed_task_flags(q: Request, names: str) fails { Fault } {
+    let allowed = "$GLOBAL_FLAGS --offline $names".split(" ")
+    for key in q.flags { if !allowed.contains(key) { fail task_args() } }
+    for key in q.values.keys_view() { if !allowed.contains(key) { fail task_args() } }
+}
+
+priv fn prepare_planned(q: Request, store: str, grant: str) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    allowed_task_flags(q, "--plan --approve")?
+    if q.words.len() != 1 { fail task_args() }
+    let p = open_project()?
+    let ws = workspace(p)?
+    let preview = propose(store, q, p, ws)?
+    for row in preview.plan.tasks {
+        if row.state != "required" || row.approval != grant { continue }
+        let .Some(pin) = previous(preview.plan.sources, row.source) else { fail stale() }
+        let source = pin.source.clone()
+        let lease = repository(p.root, source, q.offline())?
+        defer lease.release()
+        let opts = RenderOptions { root: p.root.clone(), historical: true, collect: grant.clone() }
+        let rendered = render_source(store, lease.dir, source, .Some(pin.clone()), opts)?
+        if rendered.pin != pin { fail stale() }
+        lease.verify()?
+        preflight(p, ws)?
+        return prepare_result(p.root, rendered.job, grant)?
+    }
+    fail missing_approval()
+}
+
+priv fn prepare_initial(q: Request, store: str, grant: str) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if !"init add adopt".split(" ").contains(q.word(1)) || q.has("--dry-run") { fail task_args() }
+    let inner = q.clone()
+    inner.command = q.word(1)
+    inner.words = q.words[2..q.words.len()].to_vec()
+    let _ = inner.values.remove("--approve")
+    validate_request(inner)?
+    let root = ""
+    let existing: Vec<Pin> = []
+    let files: Vec<Record> = []
+    let config = ""
+    if inner.command == "init" { root = project_path(inner)? }
+    else {
+        let p = open_project(inner.command == "adopt")?
+        if inner.command == "adopt" && !p.accepted.is_empty() { fail task_args() }
+        preflight(p, workspace(p)?)?
+        existing = p.lock.sources.clone()
+        files = p.lock.files.clone()
+        config = p.config.clone()
+        root = p.root.clone()
+    }
+    if inner.has("--snapshot") { inner.words = [inner.value("--snapshot")] }
+    let source = new_source(inner, root)?
+    let lease = repository(root, source, q.offline())?
+    defer lease.release()
+    let dir = lease.dir.clone()
+    if inner.command == "adopt" { source = historic_source(inner, source, dir)? }
+    let format = if inner.command != "init" { git(root, ["rev-parse", "--show-object-format"])? }
+        else if source.kind == "directory" { "sha1" } else { git(dir, ["rev-parse", "--show-object-format"])? }
+    init_repo(store, format)?
+    let opts = init_options(inner, source)?
+    opts.collect = grant.clone()
+    opts.root = root.clone()
+    opts.inputs.interactive = false
+    if inner.command == "add" { bind_inputs(mut opts, source, existing)? }
+    let ready = render_source(store, dir, source, .None, opts)?
+    lease.verify()?
+    if inner.command == "add" {
+        existing.push(ready.pin.clone())
+        let doc = toml.parse(with_owners(inner, config)?) catch { _ => fail invalid_config() }
+        let owners = owner_rules(doc, [pin.source.clone() for pin in existing])?
+        check_output_paths(files, existing, owners)?
+    }
+    prepare_result(root, ready.job, grant)?
+}
+
+pub fn task_command(q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let grant = q.value("--approve")
+    if !grant.is_empty() && (grant.len() != 64 || !git_oid(grant)) { fail missing_approval() }
+    if q.word(0) == "restore" {
+        let stage = std.r#test.TempDir.with_prefix("afterborn-restore-")?
+        defer stage.close()?
+        return restore_tasks(q, stage.path())?
+    }
+    if q.word(0) == "prepare" {
+        if grant.is_empty() { fail missing_approval() }
+        let stage = std.r#test.TempDir.with_prefix("afterborn-prepare-")?
+        defer stage.close()?
+        if q.has("--plan") { return prepare_planned(q, stage.path(), grant)? }
+        return prepare_initial(q, stage.path(), grant)?
+    }
+    if q.word(0) == "status" {
+        allowed_task_flags(q, "--source")?
+        if q.words.len() != 1 { fail task_args() }
+    } else if q.word(0) == "acknowledge" {
+        allowed_task_flags(q, "--approve")?
+        if q.words.len() != 1 || grant.is_empty() { fail task_args() }
+    } else {
+        allowed_task_flags(q, "--source --output --dry-run --approve")?
+        if q.words.len() != 2 || !q.has("--source") || !q.has("--output") || q.has("--dry-run") != grant.is_empty() {
+            fail task_args()
+        }
+    }
+    post_command(q)?
+}

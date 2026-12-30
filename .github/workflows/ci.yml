@@ -1,0 +1,330 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - &linux-toolchain
+        name: Check the Linux compiler and linker
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang || ! command -v ld.lld; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+      - &install-blood
+        name: Install the pinned compiler
+        shell: bash
+        run: |
+          .github/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: node scripts/openssl.ts
+      - run: bun run vp run check
+      - name: Verify the CLI examples, downloads and Pages build
+        run: bun run vp run site:verify
+
+  protocol:
+    name: Protocol
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - run: bun run vp run test:spec
+
+  build:
+    name: Build (${{ matrix.id }})
+    strategy: &targets
+      fail-fast: false
+      matrix:
+        include:
+          - id: macos-arm64
+            runner: macos-15
+          - id: linux-arm64
+            runner: ubuntu-24.04-arm
+            container: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+          - id: linux-x86_64
+            runner: ubuntu-24.04
+            container: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 35
+    outputs:
+      macos-arm64: ${{ steps.bundle.outputs.macos-arm64 }}
+      linux-arm64: ${{ steps.bundle.outputs.linux-arm64 }}
+      linux-x86_64: ${{ steps.bundle.outputs.linux-x86_64 }}
+    steps:
+      - name: Install build tools on the glibc baseline
+        if: matrix.container
+        run: |
+          dnf install -y -q --setopt=install_weak_deps=False \
+            clang gcc lld git-core tar file binutils make perl-core \
+            gzip ca-certificates findutils libatomic unzip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - *install-blood
+      - run: blood pkg fetch
+      - run: node scripts/openssl.ts
+      - run: bun scripts/pins.ts
+      - name: Build and verify the native archive
+        id: bundle
+        run: |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
+          bun run vp run archive:release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.id }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: archives/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  test:
+    name: Test (${{ matrix.id }})
+    needs: build
+    strategy: *targets
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - *linux-toolchain
+      - *install-blood
+      - run: blood pkg fetch
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-${{ matrix.id }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: archives
+      - name: Verify and unpack the release executable
+        run: node scripts/release/ci.ts extract
+        env:
+          TARGET: ${{ matrix.id }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs[matrix.id] }}
+      - name: Check Git transports and the proposal example
+        run: |
+          jq --version
+          test -x "$(git --exec-path)/git-http-backend"
+          ssh -V
+          openssl version
+          ./afterborn doctor --json
+      - run: node scripts/openssl.ts
+      - run: bun run vp run test:blood
+      - run: bun run vp run test:native
+      - run: bun run vp run test:cli
+        env:
+          AFTERBORN_TESTED_PROGRAM: ${{ github.workspace }}/afterborn
+
+  package:
+    name: Package
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      checksums: ${{ steps.pack.outputs.checksums }}
+      attempt: ${{ steps.pack.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*-${{ github.sha }}-${{ github.run_attempt }}
+          merge-multiple: true
+          path: archives
+      - id: pack
+        env:
+          ARCHIVE_DIGESTS: ${{ toJSON(needs.build.outputs) }}
+        run: bun run vp run pack:release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: archives/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-${{ github.sha }}-${{ github.run_attempt }}
+          path: packed/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  install:
+    name: Install (${{ matrix.id }})
+    needs: [build, package]
+    strategy: *targets
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: archives
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-${{ github.sha }}-${{ github.run_attempt }}
+          path: packed
+      - name: Verify local installs with the shell installer, npm and Bun
+        env:
+          ARCHIVE_SHA256: ${{ needs.build.outputs[matrix.id] }}
+          PACKAGE_CHECKSUMS: ${{ needs.package.outputs.checksums }}
+        run: bun run vp run test:install
+
+  gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04
+    if: always()
+    needs: [check, protocol, build, test, package, install]
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Require every prerequisite
+        env:
+          SUCCESS: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'skipped') && !contains(needs.*.result, 'cancelled') }}
+        run: test "$SUCCESS" = true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - name: Check job identities and results on this run attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: node scripts/release/ci.ts gate
+
+  decision:
+    name: Release decision
+    needs: gate
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && github.repository == 'ueberBrot/afterborn' && vars.AFTERBORN_RELEASES == 'enabled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      next: ${{ steps.plan.outputs.next }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - id: plan
+        env:
+          AFTERBORN_RELEASES: ${{ vars.AFTERBORN_RELEASES }}
+        run: node scripts/release/intent.ts plan
+
+  version:
+    name: Version proposal
+    needs: decision
+    if: needs.decision.outputs.next == 'version'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: ./.github/actions/setup-typescript
+      - name: Install the compiler for version parity checks
+        run: |
+          .github/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Confirm the tested commit is still authorized for versioning
+        env:
+          AFTERBORN_RELEASES: ${{ vars.AFTERBORN_RELEASES }}
+        run: node scripts/release/intent.ts version
+      - uses: changesets/action/version@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
+        with:
+          script: bun run vp run version:release
+          commit-message: Prepare the next Afterborn version
+          pr-title: Prepare the next Afterborn version
+
+  npm:
+    name: Publish packages
+    needs: [decision, package]
+    if: needs.decision.outputs.next == 'release'
+    runs-on: ubuntu-24.04
+    environment: npm
+    timeout-minutes: 60
+    concurrency: npm-${{ needs.decision.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-${{ github.sha }}-${{ needs.package.outputs.attempt }}
+          path: packed
+      - name: Publish verified native packages followed by the launcher
+        env:
+          AFTERBORN_RELEASES: ${{ vars.AFTERBORN_RELEASES }}
+          PACKAGE_CHECKSUMS: ${{ needs.package.outputs.checksums }}
+        run: node scripts/release/registry.ts publish
+
+  release:
+    name: Publish archives
+    needs: [decision, build, package, npm]
+    if: needs.decision.outputs.next == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency: release-${{ needs.decision.outputs.version }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ github.sha }}-${{ needs.package.outputs.attempt }}
+          path: archives
+      - name: Complete the draft and verify the public downloads
+        env:
+          AFTERBORN_RELEASES: ${{ vars.AFTERBORN_RELEASES }}
+          ARCHIVE_DIGESTS: ${{ toJSON(needs.build.outputs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/github.ts publish

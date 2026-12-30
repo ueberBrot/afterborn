@@ -1,0 +1,126 @@
+namespace afterborn
+
+priv struct Member {
+    key: str,
+    begin: u64,
+    value: u64,
+    end: u64,
+}
+
+priv fn json_members(text: str, pos: u64) -> Vec<Member> fails { Fault } {
+    if pos >= text.len() || text.byte(pos) != 123 { fail bad_structure() }
+    let at = std.json.skip_ws(text, pos+1)
+    let members: Vec<Member> = []
+    while at < text.len() && text.byte(at) != 125 {
+        let begin = at
+        let key_text = std.json.raw_value_at(text, mut at, 0) catch { _ => fail bad_structure() }
+        let key = std.json.decode<str>(key_text) catch { _ => fail bad_structure() }
+        at = std.json.skip_ws(text, at)
+        if at >= text.len() || text.byte(at) != 58 { fail bad_structure() }
+        let value = std.json.skip_ws(text, at+1)
+        at = value
+        std.json.skip_value(text, mut at) catch { _ => fail bad_structure() }
+        members.push(Member { key: move key, begin, value, end: at })
+        at = std.json.skip_ws(text, at)
+        if at < text.len() && text.byte(at) == 44 { at = std.json.skip_ws(text, at+1) }
+    }
+    if at >= text.len() { fail bad_structure() }
+    members
+}
+
+pub fn json_doc(text: str) -> std.json.Value fails { Fault } {
+    let doc = std.json.Value.parse(text) catch { _ => fail bad_structure() }
+    if !doc.is_object() || !portable_input(doc) { fail bad_structure() }
+    doc
+}
+
+pub fn json_field(text: str, keys: Vec<str>) -> Option<KeyValue> fails { Fault } {
+    let _ = json_doc(text)?
+    let at = std.json.skip_ws(text, 0)
+    let end = text.len()
+    for key in keys {
+        let found = for member in json_members(text, at)? {
+            if member.key != key { continue }
+            at = member.value
+            end = member.end
+            break true
+        } else { false }
+        if !found { return .None }
+    }
+    let raw = text[at..end].clone()
+    let value = std.json.Value.parse(raw) catch { _ => fail bad_structure() }
+    .Some(KeyValue { encoded: value.encode(), raw: move raw })
+}
+
+pub fn json_edit(text: str, keys: Vec<str>, target: Option<KeyValue>) -> str fails { Fault } {
+    let _ = json_doc(text)?
+    let at = std.json.skip_ws(text, 0)
+    for i in 0..keys.len() {
+        let fields = json_members(text, at)?
+        let next: u64 = 0
+        for j in 0..fields.len() {
+            let found = fields[j].clone()
+            if found.key != keys[i] { continue }
+            if i+1 < keys.len() { next = found.value; break }
+            if target is .Some(value) { return slice_edit(text, found.value, found.end, value.raw) }
+            if fields.len() == 1 { return slice_edit(text, found.begin, found.end, "") }
+            if j > 0 { return slice_edit(text, fields[j-1].end, found.end, "") }
+            return slice_edit(text, found.begin, fields[1].begin, "")
+        }
+        if next != 0 { at = next; continue }
+        let .Some(value) = target else { return text.clone() }
+        let raw = value.raw.clone()
+        let inner = keys.len()-1
+        while inner > i {
+            raw = "{${quote(keys[inner])}: $raw}"
+            inner -= 1
+        }
+        let point = at + 1
+        let sep = ": "
+        let prefix = ""
+        if !fields.is_empty() {
+            let first = fields[0].clone()
+            let last = fields[fields.len()-1].clone()
+            point = last.end
+            let indent = text[at+1..first.begin].clone()
+            prefix = ",$indent"
+            let colon = first.begin
+            std.json.skip_value(text, mut colon) catch { _ => fail bad_structure() }
+            sep = text[colon..first.value].clone()
+        } else {
+            let end = std.json.skip_ws(text, point)
+            if text[point..end].contains("\n") { prefix = "${text[point..end]}  " }
+        }
+        return slice_edit(text, point, point, "$prefix${quote(keys[i])}$sep$raw")
+    }
+    fail invalid_policy()
+}
+
+test "JSON member edits preserve exact neighboring bytes, and null differs from a missing member" {
+    let json = "{\r\n  \"user\"  :  [1,  3],\r\n  \"owner\"  :  {\"key\":null}\r\n}\r\n"
+    let nested: Vec<str> = ["owner", "key"]
+    let other: Vec<str> = ["owner", "missing"]
+    assert json_field(json, nested)?.is_some()
+    assert json_field(json, other)?.is_none()
+    let replace = json_edit(json, nested, .Some(KeyValue { encoded: "9", raw: "9" }))?
+    assert replace == std.text.replace(json, "null", "9")
+    let deleted = json_edit(replace, nested, .None)?
+    assert deleted == std.text.replace(json, "\"key\":null", "")
+    let created = json_edit(deleted, ["app", "inner"], json_field(json, nested)?)?
+    assert json_field(created, ["app", "inner"])?.is_some()
+    assert created.contains("\r\n  \"app\"  :  {\"inner\": null}")
+    assert (try json_field("{\"a\":1,\"\\u0061\":1}", ["a"])).is_err()
+}
+
+test "verify JSON edits preserve every byte outside the owned slot" {
+    verify.property(seed: 211, trials: 192) { mut trial =>
+        let port = trial.draw<u64>() % 65536
+        let sample = trial.draw<u64>()
+        let prefix = "{ \"custom\"  : [\"$sample\",true, null],\n \"app\":{\"port\": "
+        let suffix = ", \"untouched\" : \"\\u0078\"}}\n"
+        let original = "${prefix}null$suffix"
+        let value = KeyValue { encoded: "$port", raw: "$port" }
+        let updated = json_edit(original, ["app", "port"], .Some(value.clone())) ?? ""
+        updated == "$prefix$port$suffix" && (json_edit(updated, ["app", "port"], .Some(value)) ?? "") == updated
+    }
+}

@@ -1,0 +1,143 @@
+namespace afterborn
+
+@derive(std.Json)
+priv struct PreparedOutput {
+    approval: str,
+    digest: str,
+    content: str,
+}
+
+priv fn prepared_folder(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if root.is_empty() { fail private_cache() }
+    cache_folder("prepared-v1", root)?
+}
+
+priv fn cached_result(root: str, approval: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let path = "${prepared_folder(root)?}/$approval"
+    if optional_stat(path)?.is_none() { return .None }
+    let entry = std.json.decode<PreparedOutput>(read_text(path)?) catch { _ => fail private_cache() }
+    if entry.approval != approval || task_hash(entry.content) != entry.digest { fail private_cache() }
+    task_size(entry.content)?
+    .Some(entry.content.clone())
+}
+
+priv fn recorded_blob(pin: Pin, task: TemplateTask, previous: Option<Pin>) -> str {
+    let .Some(prior) = previous else { return "" }
+    for item in prior.tasks {
+        if item.id == task.id && !item.output_blob.is_empty() && task_signature(prior, item) == task_signature(pin, task) {
+            return item.output_blob.clone()
+        }
+    }
+    ""
+}
+
+priv fn previous_output(store: str, options: RenderOptions, approval: str, recorded: str, git_only: bool = false)
+    -> Option<str> needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    if !recorded.is_empty() {
+        if !git_oid(recorded) { fail invalid_lock() }
+        if run_git(store, ["cat-file", "-e", recorded.clone()])?.status == 0 {
+            let content = owned_text(store, recorded)?
+            task_size(content)?
+            if !blob_matches(content, recorded) { fail invalid_lock() }
+            return .Some(move content)
+        }
+        if git_only { return .None }
+        if !options.pristine.is_empty() {
+            let path = "${options.pristine}/$recorded"
+            if optional_stat(path)? is .Some(info) && info.kind == .File && info.len <= 262_144 {
+                let content = std.sys.Fs.read(path)?
+                if blob_matches(content, recorded) {
+                    let text = std.text.from_utf8(content) catch { _ => fail invalid_lock() }
+                    task_size(text)?
+                    return .Some(move text)
+                }
+            }
+        }
+    }
+    let value = cached_result(options.root, approval)?
+    if !recorded.is_empty() && value is .Some(text) && !blob_matches(text, recorded) { fail stale() }
+    value
+}
+
+priv struct PreparationInputs {
+    remaining: u64 = 268_435_456,
+    text: Map<str, str> = Map.new(),
+}
+
+priv fn preparation_inputs(files: Vec<Blob>, declarations: Vec<Script>) -> PreparationInputs fails { Fault } {
+    let inputs = PreparationInputs {}
+    if declarations.is_empty() { return inputs }
+    let indices: Map<str, u64> = Map.new()
+    let claims = PathClaims {}
+    for i in 0..files.len() {
+        if files[i].bytes.len() > inputs.remaining { fail expansion_limit() }
+        inputs.remaining -= files[i].bytes.len()
+        indices.insert(files[i].path.clone(), i)
+        claims.add(files[i].path)?
+    }
+    for script in declarations {
+        let task = script.task.clone()
+        if task.phase == "post" { continue }
+        if claims.overlaps(task.output)? {
+            fail problem(5, "TASK_COLLISION", "Task output ${quote(task.output)} conflicts with another file or directory. Select a new, unique output.")
+        }
+        claims.add(task.output)?
+        let .Some(index) = indices.lookup(task.input) else { fail invalid_task() }
+        let input = text_input(files[index])?
+        task_size(input)?
+        inputs.text.insert(task.id.clone(), move input)
+    }
+    inputs
+}
+
+pub fn task_outputs(store: str, options: RenderOptions, doc: toml.Value, mut pin: Pin, mut files: Vec<Blob>)
+    -> Option<TaskJob> needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let declarations = task_scripts(doc)?
+    let prior: Option<Pin> = if pin.tasks.is_empty() { options.base.clone() } else { .Some(pin.clone()) }
+    pin.tasks = []
+    if declarations.is_empty() { return .None }
+    let inputs = preparation_inputs(files, declarations)?
+    let remaining = inputs.remaining
+    let selected: Option<TaskJob> = .None
+    for script in declarations {
+        let task = script.task.clone()
+        if task.phase == "post" { pin.tasks.push(move task); continue }
+        let .Some(input) = inputs.text.remove(task.id) else { fail invalid_task() }
+        task.input_hash = task_hash(input)
+        let approval = preparation_approval(options.root, pin, task)
+        let recorded = recorded_blob(pin, task, prior)
+        if previous_output(store, options, approval, recorded)? is .Some(text) {
+            if text.len() > remaining { fail expansion_limit() }
+            remaining -= text.len()
+            task.output_blob = blob_id(store, text)?
+            files.push(Blob { path: task.output.clone(), origin: "$TEMPLATE_FILE/${task.id}",
+                mode: "100644", bytes: std.bytes.of_str(text) })
+        } else if options.collect == approval {
+            let view = TaskReview { source: pin.source.id.clone(), task: task.clone(), state: "required", approval: approval.clone() }
+            selected = .Some(TaskJob { view: move view, code: script.code.clone(), input: move input })
+        }
+        pin.tasks.push(move task)
+    }
+    files.sort_by() { a, b => a.path.cmp(b.path) }
+    if files.len() > 100_000 { fail expansion_limit() }
+    validate_links(files)?
+    selected
+}
+
+pub fn prepare_result(root: str, selected: Option<TaskJob>, grant: str, expected: str = "") -> Reply
+    needs { std.sys.Host } fails { Fault, std.sys.IoError } {
+    let .Some(job) = selected else { fail missing_approval() }
+    if grant.len() != 64 || grant != job.view.approval { fail missing_approval() }
+    let folder = prepared_folder(root)?
+    let .Some(guard) = std.sys.Fs.try_lock_path("$folder/$grant.lock")? else { fail busy() }
+    defer guard.release()
+    if optional_stat("$folder/$grant")?.is_some() { fail stale() }
+    let text = evaluate_task(job)?
+    if !expected.is_empty() && !blob_matches(text, expected) {
+        fail problem(5, "TASK_OUTPUT_MISMATCH", "The restored output differs from the accepted blob. Restore the original pristine cache before retrying.")
+    }
+    let entry = PreparedOutput { approval: grant.clone(), digest: task_hash(text), content: move text }
+    std.sys.Fs.write_durable("$folder/$grant", std.json.encode(entry), .Stable)?
+    Reply { text: "Prepared ${quote(job.view.task.output)}\n    SHA-256  ${entry.digest}\nReview a fresh preview before applying.",
+        data: "{\"prepared\":${quote(grant)},\"digest\":${quote(entry.digest)},\"reviewRequired\":true}" }
+}

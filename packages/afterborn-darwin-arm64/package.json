@@ -1,0 +1,24 @@
+{
+  "name": "@ueberbrot/afterborn-darwin-arm64",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Native Afterborn for macOS on Apple silicon.",
+  "homepage": "https://github.com/ueberBrot/afterborn#readme",
+  "license": "ISC",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ueberBrot/afterborn.git",
+    "directory": "packages/afterborn-darwin-arm64"
+  },
+  "files": [
+    "afterborn",
+    "LICENSE",
+    "licenses"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ]
+}
