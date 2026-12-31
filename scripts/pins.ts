@@ -104,13 +104,17 @@ const native = strategy(
   })
 );
 
+const cliTests = strategy(runnerSchema.extend({ shard: z.string() }));
+
 const { jobs } = z
   .object({
     jobs: z.object({
-      build: native.extend({
+      "build-linux": native.extend({
         container: z.literal(expression("matrix.container")),
       }),
-      test: strategy(runnerSchema.extend({ shard: z.string() })),
+      "build-macos": native,
+      "test-linux": cliTests.extend({ needs: z.literal("build-linux") }),
+      "test-macos": cliTests.extend({ needs: z.literal("build-macos") }),
       install: native,
     }),
   })
@@ -122,22 +126,34 @@ const platforms = targets.map(({ id, runner, platform }) => ({
   linux: platform === "linux",
 }));
 
-if (!isDeepStrictEqual(jobs.test.strategy.matrix.include, testMatrix)) {
-  throw new Error("Keep the CLI shards and required CI jobs in sync.");
+const installs = jobs.install.strategy.matrix.include;
+
+const actual = installs.map(({ id, runner, container }) => ({
+  id,
+  runner,
+  linux: container !== undefined,
+}));
+
+if (!isDeepStrictEqual(actual, platforms)) {
+  throw new Error("Keep the CI runners and native package targets in sync.");
 }
 
-for (const matrix of [
-  jobs.build.strategy.matrix.include,
-  jobs.install.strategy.matrix.include,
-]) {
-  const actual = matrix.map(({ id, runner, container }) => ({
-    id,
-    runner,
-    linux: container !== undefined,
-  }));
+for (const os of ["linux", "macos"] as const) {
+  const builds = jobs[`build-${os}`].strategy.matrix.include;
+  const expected = installs.filter(({ id }) => id.startsWith(`${os}-`));
 
-  if (!isDeepStrictEqual(actual, platforms)) {
-    throw new Error("Keep the CI runners and native package targets in sync.");
+  if (!isDeepStrictEqual(builds, expected)) {
+    throw new Error(`Keep the ${os} build and install runners in sync.`);
+  }
+
+  const tests = jobs[`test-${os}`].strategy.matrix.include;
+
+  const shards = testMatrix.filter(({ id }) =>
+    builds.some((leg) => leg.id === id)
+  );
+
+  if (!isDeepStrictEqual(tests, shards)) {
+    throw new Error(`Keep the ${os} CLI shards and required CI jobs in sync.`);
   }
 }
 

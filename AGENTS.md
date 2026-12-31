@@ -29,6 +29,7 @@ Before running integration tests, check for Bash, jq, the OpenSSH client and the
 After `bun install --frozen-lockfile --ignore-scripts` and `vp run setup`, trust the repository hooks in your client if prompted. Codex and Claude Code record a Semguard baseline on prompt submission and report new violations at Stop. Claude also tracks subagents. Stop checks outstanding tracked and untracked changes with Spock, Blood and Vite+. Changes already committed are covered by the full checks. The hooks leave the index and working files alone.
 
 - Run `vp run semguard` for all rules, `vp run fallow` for workspace dependencies and unused code, and `vp run test:spec` for exact Spock checks. Run `vp run check` and `vp run test` before completing a change.
+- Run `vp run test:native` for all Blood tests. Mark VM-compatible property tests with `@tag("property")` so `vp run test:vm` also checks them on the Blood VM.
 - The project MCP entries in `.codex/config.toml` and `.mcp.json` use the installed `./node_modules/.bin/vp exec` from the repository root. Use Semguard for rule queries, Spock for models and read-only Fallow for TypeScript analysis. Keep the entries in sync. Avoid registering the same server twice in one client.
 - These are development tools. The product's `afterborn mcp` server needs explicit grants for a generated project.
 

@@ -146,6 +146,7 @@ pub fn check_collisions(p: Project, paths: Vec<str>) needs { std.sys.Host } fail
         _ => ?,
     }
 }
+@tag("property")
 test "claims match whole paths and ancestors without capturing similarly named siblings" {
     verify.property(seed: 2181, trials: 128) { mut t =>
         let names = ["app", "App", "app/x", "app/y", "app/x/y", "APP/X", "app/xy", "apple", "other/app", "other"]

@@ -139,15 +139,16 @@ export default defineConfig({
       "setup:packages": "blood pkg fetch",
       "setup:tls": "node scripts/openssl.ts",
       test: [
-        "vp run test:blood",
+        "vp run test:vm",
         "vp run test:native",
         "vp run test:spec",
         "vp run test:cli",
       ],
-      "test:blood": "BLOOD_TEST_TIMEOUT_MS=240000 blood test",
+      "test:vm":
+        "BLOOD_TEST_TIMEOUT_MS=240000 blood test --engine vm --tag property",
       "test:native": [
         "node --test test/release/openssl.ts",
-        "blood test --engine native",
+        "BLOOD_TEST_TIMEOUT_MS=240000 blood test --engine native",
       ],
       "test:cli": "vp test run",
       "refresh:schemas": [
