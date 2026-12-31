@@ -102,6 +102,7 @@ test "dependencies use stable ordering and require a complete acyclic graph" {
     assert fault.message.contains("cycle blocks") && fault.message.contains("third depends on first")
 }
 
+@tag("property")
 test "permuting a dependency chain never changes its order or permits a cycle" {
     verify.property(seed: 2167, trials: 96) { mut t =>
         let count = t.pick(10)+2

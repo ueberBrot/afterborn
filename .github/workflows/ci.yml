@@ -31,6 +31,8 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: bun run vp run check
+      - name: Run property tests on the Blood VM
+        run: bun run vp run test:vm
       - name: Verify downloads and both site paths
         run: bun run vp run site:static
 
@@ -42,33 +44,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - &setup-cli
+        uses: ./.github/actions/setup-typescript
+        with:
+          cli-only: "true"
       - run: bun run vp run test:spec
 
-  build:
+  build-linux:
     name: Build (${{ matrix.id }})
-    strategy: &targets
+    strategy:
       fail-fast: false
       matrix:
         include:
-          - id: macos-arm64
-            runner: macos-15
-          - id: linux-arm64
+          - &linux-arm64
+            id: linux-arm64
             runner: ubuntu-24.04-arm
             container: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
-          - id: linux-x86_64
+          - &linux-x86_64
+            id: linux-x86_64
             runner: ubuntu-24.04
             container: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     timeout-minutes: 35
     outputs:
-      macos-arm64: ${{ steps.bundle.outputs.macos-arm64 }}
       linux-arm64: ${{ steps.bundle.outputs.linux-arm64 }}
       linux-x86_64: ${{ steps.bundle.outputs.linux-x86_64 }}
-    steps:
+    steps: &build-steps
       - name: Install build tools on the glibc baseline
-        if: matrix.container
+        if: runner.os == 'Linux'
         run: |
           dnf install -y -q --setopt=install_weak_deps=False \
             clang gcc lld git-core tar file binutils make perl-core \
@@ -76,12 +80,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - *setup-cli
       - *install-blood
-      - run: blood pkg fetch
-      - run: node scripts/openssl.ts
-      - run: bun scripts/pins.ts
-      - run: bun run vp run test:blood
+      - name: Fetch Blood packages and build OpenSSL in parallel
+        run: bun run vp run setup:build
       - run: bun run vp run test:native
       - name: Build and verify the native archive
         id: bundle
@@ -96,9 +98,70 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  test:
+  build-macos:
+    name: Build (${{ matrix.id }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - &macos-arm64
+            id: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    outputs:
+      macos-arm64: ${{ steps.bundle.outputs.macos-arm64 }}
+    steps: *build-steps
+
+  test-linux:
     name: Test (${{ matrix.id }}, ${{ matrix.shard }})
-    needs: build
+    needs: build-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-arm64
+            runner: ubuntu-24.04-arm
+            shard: 1/1
+          - id: linux-x86_64
+            runner: ubuntu-24.04
+            shard: 1/1
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      AFTERBORN_TESTED_PROGRAM: ${{ github.workspace }}/afterborn
+      ARCHIVE_SHA256: ${{ needs.build-linux.outputs[matrix.id] }}
+    steps: &test-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-typescript
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-${{ matrix.id }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: archives
+      - name: Verify and unpack the release executable
+        run: node scripts/release/ci.ts extract
+        env:
+          TARGET: ${{ matrix.id }}
+      - name: Check Git transports and the proposal example
+        run: |
+          jq --version
+          test -x "$(git --exec-path)/git-http-backend"
+          ssh -V
+          openssl version
+          ./afterborn doctor --json
+      - name: Verify the CLI examples
+        if: matrix.id == 'linux-x86_64'
+        run: bun run vp run site:examples
+      - name: Run CLI tests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bun run vp run test:cli --shard="$SHARD"
+
+  test-macos:
+    name: Test (${{ matrix.id }}, ${{ matrix.shard }})
+    needs: build-macos
     strategy:
       fail-fast: false
       matrix:
@@ -115,48 +178,16 @@ jobs:
           - id: macos-arm64
             runner: macos-15
             shard: 4/4
-          - id: linux-arm64
-            runner: ubuntu-24.04-arm
-            shard: 1/1
-          - id: linux-x86_64
-            runner: ubuntu-24.04
-            shard: 1/1
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     env:
       AFTERBORN_TESTED_PROGRAM: ${{ github.workspace }}/afterborn
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: native-${{ matrix.id }}-${{ github.sha }}-${{ github.run_attempt }}
-          path: archives
-      - name: Verify and unpack the release executable
-        run: node scripts/release/ci.ts extract
-        env:
-          TARGET: ${{ matrix.id }}
-          ARCHIVE_SHA256: ${{ needs.build.outputs[matrix.id] }}
-      - name: Check Git transports and the proposal example
-        run: |
-          jq --version
-          test -x "$(git --exec-path)/git-http-backend"
-          ssh -V
-          openssl version
-          ./afterborn doctor --json
-      - name: Verify the CLI examples
-        if: matrix.id == 'linux-x86_64'
-        run: bun run vp run site:examples
-      - name: Run CLI tests
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: bun run vp run test:cli --shard="$SHARD"
+      ARCHIVE_SHA256: ${{ needs.build-macos.outputs[matrix.id] }}
+    steps: *test-steps
 
   package:
     name: Package
-    needs: build
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -166,7 +197,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - *setup-cli
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: native-*-${{ github.sha }}-${{ github.run_attempt }}
@@ -174,7 +205,12 @@ jobs:
           path: archives
       - id: pack
         env:
-          ARCHIVE_DIGESTS: ${{ toJSON(needs.build.outputs) }}
+          ARCHIVE_DIGESTS: &archive-digests >-
+            {
+              "macos-arm64": ${{ toJSON(needs.build-macos.outputs.macos-arm64) }},
+              "linux-arm64": ${{ toJSON(needs.build-linux.outputs.linux-arm64) }},
+              "linux-x86_64": ${{ toJSON(needs.build-linux.outputs.linux-x86_64) }}
+            }
         run: bun run vp run pack:release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -193,15 +229,18 @@ jobs:
 
   install:
     name: Install (${{ matrix.id }})
-    needs: [build, package]
-    strategy: *targets
+    needs: [build-linux, build-macos, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [*macos-arm64, *linux-arm64, *linux-x86_64]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - *setup-cli
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ github.sha }}-${{ github.run_attempt }}
@@ -212,7 +251,7 @@ jobs:
           path: packed
       - name: Verify local installs with the shell installer, npm and Bun
         env:
-          ARCHIVE_SHA256: ${{ needs.build.outputs[matrix.id] }}
+          ARCHIVE_SHA256: ${{ needs.build-linux.outputs[matrix.id] || needs.build-macos.outputs[matrix.id] }}
           PACKAGE_CHECKSUMS: ${{ needs.package.outputs.checksums }}
         run: bun run vp run test:install
 
@@ -220,7 +259,15 @@ jobs:
     name: CI Gate
     runs-on: ubuntu-24.04
     if: always()
-    needs: [check, protocol, build, test, package, install]
+    needs:
+      - check
+      - protocol
+      - build-linux
+      - build-macos
+      - test-linux
+      - test-macos
+      - package
+      - install
     permissions:
       actions: read
       contents: read
@@ -233,7 +280,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - *setup-cli
       - name: Check job identities and results on this run attempt
         env:
           GH_TOKEN: ${{ github.token }}
@@ -319,7 +366,7 @@ jobs:
 
   release:
     name: Publish archives
-    needs: [decision, build, package, npm]
+    needs: [decision, build-linux, build-macos, package, npm]
     if: needs.decision.outputs.next == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -339,6 +386,6 @@ jobs:
       - name: Complete the draft and verify the public downloads
         env:
           AFTERBORN_RELEASES: ${{ vars.AFTERBORN_RELEASES }}
-          ARCHIVE_DIGESTS: ${{ toJSON(needs.build.outputs) }}
+          ARCHIVE_DIGESTS: *archive-digests
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release/github.ts publish
