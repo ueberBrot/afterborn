@@ -9,6 +9,7 @@ import { engines, packageManager, version } from "../package.json";
 import { targets } from "../packages/afterborn/src/targets.ts";
 import { skills } from "../skills-lock.json";
 import { libraryDir } from "./openssl.ts";
+import { testMatrix } from "./release/ci.ts";
 import { manifestFor } from "./release/pack.ts";
 
 const read = (name: string) => readFileSync(name, "utf-8");
@@ -84,31 +85,37 @@ for (const target of targets) {
 
 const expression = (value: string) => `\${{ ${value} }}`;
 
-const strategy = z.object({
-  strategy: z.object({
-    matrix: z.object({
-      include: z.array(
-        z.object({
-          id: z.string(),
-          runner: z.string(),
-          container: z
-            .string()
-            .regex(/^almalinux:9@sha256:[a-f0-9]{64}$/u)
-            .optional(),
-        })
-      ),
+const runnerSchema = z.object({ id: z.string(), runner: z.string() });
+
+const strategy = <T extends z.ZodType>(leg: T) =>
+  z.object({
+    "runs-on": z.literal(expression("matrix.runner")),
+    strategy: z.object({
+      matrix: z.strictObject({ include: z.array(leg) }),
     }),
-  }),
-});
+  });
+
+const native = strategy(
+  runnerSchema.extend({
+    container: z
+      .string()
+      .regex(/^almalinux:9@sha256:[a-f0-9]{64}$/u)
+      .optional(),
+  })
+);
+
+const cliTests = strategy(runnerSchema.extend({ shard: z.string() }));
 
 const { jobs } = z
   .object({
     jobs: z.object({
-      build: strategy.extend({
+      "build-linux": native.extend({
         container: z.literal(expression("matrix.container")),
       }),
-      test: strategy,
-      install: strategy,
+      "build-macos": native,
+      "test-linux": cliTests.extend({ needs: z.literal("build-linux") }),
+      "test-macos": cliTests.extend({ needs: z.literal("build-macos") }),
+      install: native,
     }),
   })
   .parse(Bun.YAML.parse(read(".github/workflows/ci.yml")));
@@ -119,17 +126,34 @@ const platforms = targets.map(({ id, runner, platform }) => ({
   linux: platform === "linux",
 }));
 
-for (const job of Object.values(jobs)) {
-  const actual = job.strategy.matrix.include.map(
-    ({ id, runner, container }) => ({
-      id,
-      runner,
-      linux: container !== undefined,
-    })
+const installs = jobs.install.strategy.matrix.include;
+
+const actual = installs.map(({ id, runner, container }) => ({
+  id,
+  runner,
+  linux: container !== undefined,
+}));
+
+if (!isDeepStrictEqual(actual, platforms)) {
+  throw new Error("Keep the CI runners and native package targets in sync.");
+}
+
+for (const os of ["linux", "macos"] as const) {
+  const builds = jobs[`build-${os}`].strategy.matrix.include;
+  const expected = installs.filter(({ id }) => id.startsWith(`${os}-`));
+
+  if (!isDeepStrictEqual(builds, expected)) {
+    throw new Error(`Keep the ${os} build and install runners in sync.`);
+  }
+
+  const tests = jobs[`test-${os}`].strategy.matrix.include;
+
+  const shards = testMatrix.filter(({ id }) =>
+    builds.some((leg) => leg.id === id)
   );
 
-  if (!isDeepStrictEqual(actual, platforms)) {
-    throw new Error("Keep the CI runners and native package targets in sync.");
+  if (!isDeepStrictEqual(tests, shards)) {
+    throw new Error(`Keep the ${os} CLI shards and required CI jobs in sync.`);
   }
 }
 

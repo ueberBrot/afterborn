@@ -16,15 +16,22 @@ const laterJobs = new Set([
   "Publish archives",
 ]);
 
+export const testMatrix = targets.flatMap(({ id, runner, platform }) => {
+  const count = platform === "darwin" ? 4 : 1;
+
+  return Array.from({ length: count }, (_, index) => ({
+    id,
+    runner,
+    shard: `${index + 1}/${count}`,
+  }));
+});
+
 export const required = [
   "Check",
   "Protocol",
   "Package",
-  ...targets.flatMap(({ id }) => [
-    `Build (${id})`,
-    `Test (${id})`,
-    `Install (${id})`,
-  ]),
+  ...targets.flatMap(({ id }) => [`Build (${id})`, `Install (${id})`]),
+  ...testMatrix.map(({ id, shard }) => `Test (${id}, ${shard})`),
 ];
 
 const jobsPage = z.object({
@@ -34,6 +41,8 @@ const jobsPage = z.object({
       id: z.number().int().positive(),
       run_id: z.number().int().positive(),
       run_attempt: z.number().int().positive().optional(),
+      created_at: z.iso.datetime({ offset: true }),
+      completed_at: z.iso.datetime({ offset: true }).nullable(),
       head_sha: z.string(),
       name: z.string(),
       status: z.string(),
@@ -88,6 +97,11 @@ const matchJobs = (run: Run, jobs: Job[]) => {
     );
     assert.equal(job.status, "completed", `${job.name} did not finish`);
     assert.equal(job.conclusion, "success", `${job.name} was not successful`);
+    assert.ok(
+      job.completed_at !== null &&
+        Date.parse(job.completed_at) >= Date.parse(job.created_at),
+      `${job.name} did not finish in this attempt. Re-run all jobs to rebuild the complete set.`
+    );
   }
 
   const missing = required.filter((name) => !actual.has(name));

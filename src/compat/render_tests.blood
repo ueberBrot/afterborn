@@ -18,6 +18,7 @@ priv fn block_questions() -> Vec<Question> fails { Fault } {
     doc.questions
 }
 
+@tag("property")
 test "imported loops and both condition branches preserve literal data and obey the native budget" {
     let questions = block_questions()?
     let text = "{% for name in names %}{% if not enabled %}no{% else %}{{ name }}{% endif %}\n{% endfor %}"

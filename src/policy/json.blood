@@ -112,6 +112,7 @@ test "JSON member edits preserve exact neighboring bytes, and null differs from 
     assert (try json_field("{\"a\":1,\"\\u0061\":1}", ["a"])).is_err()
 }
 
+@tag("property")
 test "verify JSON edits preserve every byte outside the owned slot" {
     verify.property(seed: 211, trials: 192) { mut trial =>
         let port = trial.draw<u64>() % 65536

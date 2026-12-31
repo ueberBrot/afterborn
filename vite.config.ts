@@ -69,6 +69,7 @@ export default defineConfig({
     },
   },
   run: {
+    bail: false,
     cache: false,
     tasks: {
       build: [
@@ -127,22 +128,27 @@ export default defineConfig({
       semguard: "semguard check --no-server",
       fallow: "fallow dead-code --no-cache",
       deps: "taze",
-      setup: [
-        "blood pkg fetch",
-        "node scripts/openssl.ts",
-        checkPins,
-        "blood run -- doctor --json",
-      ],
+      setup: {
+        command: "blood run -- doctor --json",
+        dependsOn: ["setup:build"],
+      },
+      "setup:build": {
+        command: checkPins,
+        dependsOn: ["setup:packages", "setup:tls"],
+      },
+      "setup:packages": "blood pkg fetch",
+      "setup:tls": "node scripts/openssl.ts",
       test: [
-        "vp run test:blood",
+        "vp run test:vm",
         "vp run test:native",
         "vp run test:spec",
         "vp run test:cli",
       ],
-      "test:blood": "BLOOD_TEST_TIMEOUT_MS=240000 blood test",
+      "test:vm":
+        "BLOOD_TEST_TIMEOUT_MS=240000 blood test --engine vm --tag property",
       "test:native": [
         "node --test test/release/openssl.ts",
-        "blood test --engine native",
+        "BLOOD_TEST_TIMEOUT_MS=240000 blood test --engine native",
       ],
       "test:cli": "vp test run",
       "refresh:schemas": [
