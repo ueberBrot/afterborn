@@ -1,13 +1,17 @@
 name: Prepare the workspace
-description: Set up pinned Node and Bun and install the frozen workspace.
+description: Install the frozen workspace with pinned Bun and optional Node.
 inputs:
+  bun-only:
+    description: Skip Node setup for jobs that run entirely on Bun.
+    default: "false"
   cli-only:
     description: Skip dependencies used only to build the Astro site.
     default: "false"
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+    - if: inputs.bun-only != 'true'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version-file: .node-version
         package-manager-cache: false
