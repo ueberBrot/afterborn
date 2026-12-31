@@ -9,6 +9,7 @@ test "managed paths cannot alias controls or escape" {
     assert (try validate_link("a/b", std.bytes.of_str("../../outside"))).is_err()
 }
 
+@tag("property")
 test "path boundaries and relative links respect the actual parent depth" {
     verify.property(seed: 811, trials: 500) { mut t =>
         let depth = t.pick(14)

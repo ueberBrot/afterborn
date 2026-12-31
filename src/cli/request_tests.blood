@@ -15,6 +15,7 @@ test "invalid input fails without repeating sensitive operands" {
     }
 }
 
+@tag("property")
 test "the structured output preserves JSON quoting" {
     verify.property(seed: 71, trials: 128) { mut t =>
         let pieces = ["\"", "\n", "\r", "\\", "\t", "🚀", "\0", "\u{1b}", "\u{301}", "\u{2028}", "end", "\\u001b"]

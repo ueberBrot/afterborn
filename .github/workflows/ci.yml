@@ -31,6 +31,8 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: bun run vp run check
+      - name: Run property tests on the Blood VM
+        run: bun run vp run test:vm
       - name: Verify downloads and both site paths
         run: bun run vp run site:static
 
@@ -42,7 +44,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - &setup-cli
+        uses: ./.github/actions/setup-typescript
+        with:
+          cli-only: "true"
       - run: bun run vp run test:spec
 
   build-linux:
@@ -75,11 +80,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - *setup-cli
       - *install-blood
       - name: Fetch Blood packages and build OpenSSL in parallel
         run: bun run vp run setup:build
-      - run: bun run vp run test:blood
       - run: bun run vp run test:native
       - name: Build and verify the native archive
         id: bundle
@@ -193,7 +197,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - *setup-cli
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: native-*-${{ github.sha }}-${{ github.run_attempt }}
@@ -236,7 +240,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - *setup-cli
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ github.sha }}-${{ github.run_attempt }}
@@ -276,7 +280,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-typescript
+      - *setup-cli
       - name: Check job identities and results on this run attempt
         env:
           GH_TOKEN: ${{ github.token }}

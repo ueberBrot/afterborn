@@ -118,6 +118,7 @@ pub fn unique_selection(ids: Vec<str>) -> bool {
     true
 }
 
+@tag("property")
 test "a source selection cannot repeat even in a plan saved by an older client" {
     assert unique_selection([])
     verify.property(seed: 2166, trials: 160) { mut t =>
