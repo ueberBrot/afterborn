@@ -1,47 +1,37 @@
 ---
 title: Connect an existing project
-description: Recover the original template and answers, keep the files you changed, and start following future releases.
+description: Connect a project that you already have to its template, then get later updates.
 sidebar:
-  label: Adopt a project
+  label: Existing project
 ---
 
-Find the exact commit, release tag or clean directory you started from. This lets Afterborn tell which edits are yours. If your project has a Copier answers file or `.cruft.json`, see [import an existing project](./compatibility.md#import-an-existing-project).
+You need the version of the template that your project came from. Afterborn uses it to find out which changes are yours.
 
-## Start from a known tag
+If your project has a Copier answers file or a `.cruft.json` file, [import it](./compatibility.md#import-an-existing-project) instead.
 
-Work on a clean, committed branch in your existing project. In this example, the original version was `v1.0.0`. Future updates should follow the starter's `main` branch.
+## Connect it
+
+Commit your work, then preview the connection. Here the project started from tag `v1.0.0` and follows `main` from now on.
 
 ```sh
-git status --short --branch
-git -C ../starter show --stat v1.0.0
 afterborn adopt ../starter --base v1.0.0 --ref refs/heads/main --dry-run
 ```
 
-`--base` identifies the version you started with. Use `--ref` or `--version-range` to tell Afterborn what to follow next. If you know the original commit ID, you can use that as the base.
-
-For a template with questions, include the original public answers with `--data KEY=VALUE` or `--data-file FILE`. Choose `--defaults` only if the defaults at that revision were what you used. Repeat these options when you apply.
-
-## Check the differences
-
-The preview lists edits and deletions to files from the original template. Afterborn keeps unrelated project files without listing them. If almost every file looks different, check the revision, answers, subdirectory and renderer before accepting.
+The preview lists the template files that you changed or deleted. If almost every file is in the list, try a different version. If the template has questions, add your original answers with `--data KEY=VALUE`.
 
 ```sh
-afterborn adopt ../starter --base v1.0.0 --ref refs/heads/main --yes
-git show --stat HEAD
+afterborn adopt ../starter --base v1.0.0 --ref refs/heads/main
 afterborn plan
 ```
 
-Adoption adds the manifest, the lock and any project recipe. It leaves your project files in place. You can now [review the first update](./updates.md).
+`adopt` adds `afterborn.toml` and `afterborn.lock` and leaves your other files as they are. You can now [update the project](./updates.md).
 
-## Start from a clean directory
+## Connect it without Git history
 
-For an old export without Git history, keep a copy of the original starter outside the project.
+If you only have a copy of the original files, use that folder. Do not use your edited project.
 
 ```sh
-afterborn adopt --snapshot ../pristine --dry-run
-afterborn adopt --snapshot ../pristine --yes
+afterborn adopt --snapshot ../original
 ```
 
-This directory becomes the source. Replacing its contents with a newer snapshot supplies an update. Keep recoverable copies of both versions. Don't use your edited project as the original snapshot.
-
-If you can't establish the baseline, preserve the current project. Generate a separate candidate from a known release and compare the files before you decide how to proceed.
+To supply an update later, replace the contents of that folder with the newer files.

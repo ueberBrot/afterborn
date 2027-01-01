@@ -1,9 +1,16 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import { expect } from "vite-plus/test";
 
 import { parseReply } from "../support/protocol.ts";
+import { answerInTerminal } from "../support/terminal.ts";
 import { checkTrace } from "../support/trace.ts";
 import { test } from "../support/world.ts";
 import type { World } from "../support/world.ts";
@@ -228,6 +235,68 @@ test("preserves concurrent work, rejects staged scope changes and excludes linke
   expect(readFileSync(otherPath, "utf-8")).toBe("keep this\n");
   expect(git(p.project, "show", "HEAD:notes")).toBe("local");
   expect(cli(second, "plan").status).toBe(4);
+});
+
+test("a conflicting update in a terminal asks once before it starts", ({
+  world,
+}) => {
+  const p = setup(world);
+  p.upstream("conflict", 2);
+  const question = "Start the update and resolve the conflicts yourself?";
+  const state = p.checkout();
+
+  expect(p.update().stdout + p.update().stderr).not.toContain(question);
+  expect(p.update("--yes").status).toBe(4);
+
+  const declined = answerInTerminal(world, p.project, "", "update");
+
+  expect(declined.stdout).toContain(question);
+  expect(declined.stdout).toContain("Cancelled.");
+  expect(p.checkout()).toStrictEqual(state);
+
+  const accepted = answerInTerminal(world, p.project, "y", "update");
+
+  expect(accepted.stdout).toContain("Pending update");
+  expect(accepted.stdout).not.toContain("Apply these changes?");
+
+  const blocked = p.update("--yes").stderr;
+
+  expect(blocked).toContain("BUSY");
+  expect(blocked).toContain("afterborn update --abort");
+  expect(p.update("--abort").status).toBe(0);
+  expect(p.checkout()).toStrictEqual(state);
+});
+
+test("a plan warns about changed Git hooks and replaces an older plan file", ({
+  world,
+}) => {
+  const p = setup(world);
+  const { cli, git, root } = world;
+  const save = path.join(root, "review.json");
+  const plan = () => cli(p.project, "plan", "--save", save, "--agent");
+  mkdirSync(path.join(p.src, ".husky"));
+  writeFileSync(path.join(p.src, ".husky/pre-commit"), "npm test\n");
+  p.upstream("maintainer", 2);
+
+  expect(JSON.parse(plan().stdout)).toMatchObject({ diagnostics: [] });
+
+  git(p.project, "config", "core.hooksPath", ".husky/_");
+
+  expect(JSON.parse(plan().stdout)).toMatchObject({
+    diagnostics: [{ code: "HOOKS_CHANGED", severity: "warning" }],
+  });
+
+  const older = readFileSync(save, "utf-8");
+  p.upstream("conflict", 3);
+
+  expect(plan().status).toBe(4);
+  expect(readFileSync(save, "utf-8")).not.toBe(older);
+  expect(statSync(save).mode % 0o1000).toBe(0o600);
+
+  writeFileSync(save, "my notes\n");
+
+  expect(plan().stdout).toContain("PLAN_EXISTS");
+  expect(readFileSync(save, "utf-8")).toBe("my notes\n");
 });
 
 test("checks tracked, ignored and foreign Git state before changing files", ({

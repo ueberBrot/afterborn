@@ -1,0 +1,90 @@
+namespace afterborn
+
+priv fn version_error() -> Fault {
+    problem(5, "CLI_VERSION", "The downloaded program did not report the expected version. Check the platform and requested release. Your installed program is unchanged.")
+}
+
+priv fn installed_version(path: str, bun: bool = false) -> str needs { std.sys.Process } {
+    let args: Vec<str> = if bun { [path.clone(), "--version", "--no-color"] } else { ["--version", "--no-color"] }
+    let program = if bun { "bun" } else { path.clone() }
+    let cmd = std.sys.Command { args, cwd: "/", timeout_ns: 10_000_000_000, ..std.sys.command(program) }
+    let got = std.sys.Process.run_status(cmd) ?? return ""
+    if got.status != .Code(0) { return "" }
+    let version = std.text.strip_prefix(got.stdout.trim(), "afterborn ") ?? return ""
+    if !release_number(version) { return "" }
+    version
+}
+
+priv fn write_candidate(path: str, bytes: [u8], mode: u16) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, (mode & 493).to_u32())?
+}
+
+priv fn installation_changed() -> Fault {
+    problem(5, "CLI_CHANGED", "The installation changed during this operation. Check afterborn version and run --dry-run again before retrying.")
+}
+
+priv fn same_installation(path: str, original: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return false
+    info.kind == .File && identity(info) == identity(original) && info.len == original.len &&
+        info.mode == original.mode && info.nlink == original.nlink && info.modified == original.modified
+}
+
+priv fn installation_race(path: str, file: str) -> Fault {
+    problem(5, "CLI_CHANGED", "The installation changed during replacement. Inspect both ${quote(path)} and the preserved file ${quote(file)} before retrying.")
+}
+
+priv fn restore_displaced(path: str, file: str, candidate: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    if !same_installation(path, candidate) { return false }
+    (try std.sys.Fs.exchange(file, path)).is_ok() && same_installation(file, candidate)
+}
+
+priv fn change_native(path: str, info: std.sys.Stat, q: Request) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, ReleaseDownloads, Publish } fails { Fault, std.sys.IoError } {
+    let upgrade = q.command == "upgrade"
+    let requested = q.value("--version")
+    let expected = requested.clone()
+    let program: Vec<u8> = []
+    if upgrade {
+        if q.has("--from") { program = local_cli(q.value("--from"))? }
+        else {
+            let release = published_cli(requested)?
+            if requested.is_empty() && !newer_release(release.version) { return "" }
+            expected = release.version.clone()
+            program = download_cli(release)?
+        }
+    }
+    let dir = std.path.parent(path) catch { _ => fail installation_changed() }
+    let stage = "$dir/.afterborn-install.${random_id()?}"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    let keep = false
+    defer { if !keep { std.sys.Fs.remove_tree(stage)? } }
+    let file = "$stage/afterborn"
+    let version = ""
+    let candidate = info
+    if upgrade {
+        write_candidate(file, program, info.mode)?
+        candidate = std.sys.Fs.lstat(file)?
+        version = installed_version(file)
+        if version.is_empty() || !expected.is_empty() && version != expected { fail version_error() }
+        if !same_installation(file, candidate) { keep = true; fail installation_race(path, file) }
+        if requested.is_empty() && version != VERSION && !newer_release(version) {
+            fail problem(5, "CLI_DOWNGRADE", "This archive contains an older release. Add --version $version to select that release explicitly.")
+        }
+    }
+    if info != (std.sys.Fs.lstat(path) ?? fail installation_changed()) { fail installation_changed() }
+    if upgrade { std.sys.Fs.exchange(file, path)? }
+    else { publish_new(path, file)? }
+    keep = true
+    if !same_installation(file, info) {
+        let restored = if upgrade { restore_displaced(path, file, candidate) } else { (try publish_new(file, path)).is_ok() }
+        if !restored { fail installation_race(path, file) }
+        keep = false
+        fail installation_changed()
+    }
+    if upgrade && !same_installation(path, candidate) { fail installation_race(path, file) }
+    keep = false
+    version
+}

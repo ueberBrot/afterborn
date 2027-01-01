@@ -1,0 +1,134 @@
+namespace afterborn
+
+priv layer ReleaseFixture(move info: str, move archive: Vec<u8>, move redirect: str): ReleaseDownloads {
+    fn get(url: str, limit: u64, binary: bool) -> HttpDownload fails { Fault } {
+        if !binary && limit == 1_048_576 && (url == "$RELEASE_API/latest" || url == "$RELEASE_API/tags/v1.2.3") {
+            return HttpDownload { status: 200, bytes: std.bytes.of_str(info) }
+        }
+        if binary && limit == archive.len() {
+            if url == "https://github.com/ueberBrot/afterborn/releases/download/v1.2.3/${cli_archive()}" {
+                let headers = http.ClientHeaders.new()
+                headers.append("Location", redirect) catch { _ => fail bad_release() }
+                return HttpDownload { status: 302, headers: move headers }
+            }
+            if url == redirect { return HttpDownload { status: 200, bytes: archive.clone() } }
+        }
+        fail problem(1, "UNEXPECTED_REQUEST", "Unexpected fixture request.")
+    }
+}
+
+priv fn fixture_release(archive: [u8]) -> str {
+    let hash = std.enc.hex_str(std.crypto.sha256(archive))
+    "{\"tag_name\":\"v1.2.3\",\"draft\":false,\"prerelease\":false,\"id\":1,\"author\":{\"login\":\"sample\"},\"assets\":[{\"name\":\"${cli_archive()}\",\"id\":10,\"state\":\"uploaded\",\"size\":${archive.len()},\"digest\":\"sha256:$hash\"}]}"
+}
+
+test "GitHub metadata pins the exact release, archive size and checksum across the signed redirect" {
+    let bytes: Vec<u8> = []
+    let tarball = tar.Writer.new()
+    tarball.write_entry(tar.Header.file("LICENSE", 3), "ISC", mut bytes)?
+    tarball.write_entry(tar.Header.file("afterborn", 4), "tool", mut bytes)?
+    tarball.finish(mut bytes)?
+    let archive = std.compress.gzip.compress(bytes)
+    let info = fixture_release(archive)
+    let mirror = "https://release-assets.githubusercontent.com/test?signature=private"
+    provide { ReleaseFixture(info.clone(), archive.clone(), mirror.clone()) } {
+        let release = published_cli("")?
+        assert release.version == "1.2.3"
+        assert download_cli(release)? == std.bytes.of_str("tool")
+        assert published_cli("1.2.3")?.checksum == release.checksum
+    }
+    for other in ["http://release-assets.githubusercontent.com/test", "https://release-assets.githubusercontent.com.invalid/test",
+        "https://other.example/test", "https://github.com/login"] {
+        let headers = http.ClientHeaders.new()
+        headers.append("location", other) catch { _ => fail bad_release() }
+        assert (try release_redirect(headers)).is_err()
+    }
+    archive[0] = 0
+    provide { ReleaseFixture(info.clone(), archive.clone(), mirror.clone()) } {
+        let .Err(fault) = try download_cli(published_cli("")?) else { fail bad_release() }
+        assert fault.code == "CLI_ARCHIVE"
+        assert !fault.message.contains("signature")
+    }
+}
+
+test "a partial release or an unexpected GitHub tag never supplies an upgrade" {
+    let valid = fixture_release("data")
+    for info in [valid.replace("v1.2.3", "v1.2.4"), valid.replace("false", "true"),
+        valid.replace("v1.2.3", "v1.2.3-beta.1"), valid.replace("uploaded", "starter"),
+        valid.replace("sha256:", ""), valid.replace(cli_archive(), "other.tar.gz"), valid.replace("\"size\":4", "\"size\":67108865")] {
+        provide { ReleaseFixture(info.clone(), [], "") } {
+            let .Err(fault) = try published_cli("1.2.3") else { fail bad_release() }
+            assert fault.code == "CLI_RELEASE"
+        }
+    }
+}
+
+test "only one regular afterborn member can supply the program" {
+    for name in ["other", "afterborn"] {
+        let bytes: Vec<u8> = []
+        let tarball = tar.Writer.new()
+        tarball.write_entry(tar.Header.file(name, 3), "one", mut bytes)?
+        if name == "afterborn" { tarball.write_entry(tar.Header.file(name, 3), "two", mut bytes)? }
+        tarball.finish(mut bytes)?
+        let archive = std.compress.gzip.compress(bytes)
+        let .Err(fault) = try verified_binary(archive, std.enc.hex_str(std.crypto.sha256(archive))) else { fail bad_release() }
+        assert fault.code == "CLI_ARCHIVE"
+    }
+}
+
+test "rollback only takes back the staged binary and preserves a newer replacement" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("afterborn-rollback-")?
+        defer temp.close()?
+        let path = "${temp.path()}/afterborn"
+        let displaced = "${temp.path()}/previous"
+        write_new(path, "candidate", 448)?
+        let candidate = std.sys.Fs.lstat(path)?
+        write_new(displaced, "previous", 448)?
+        assert restore_displaced(path, displaced, candidate)
+        assert std.sys.Fs.read_text(path)? == "previous"
+        assert std.sys.Fs.read_text(displaced)? == "candidate"
+        std.sys.Fs.exchange(path, displaced)?
+        let other = "${temp.path()}/other"
+        write_new(other, "different", 448)?
+        std.sys.Fs.rename(other, path)?
+        assert !restore_displaced(path, displaced, candidate)
+        assert std.sys.Fs.read_text(path)? == "different"
+        assert std.sys.Fs.read_text(displaced)? == "previous"
+    }
+}
+
+test "a changed binary or launcher invalidates approval before Homebrew runs" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("afterborn-confirm-")?
+        defer temp.close()?
+        let root = std.sys.Fs.resolve(temp.path())?
+        let keg = "$root/Cellar/afterborn/1.0.0/bin"
+        let file = "$keg/afterborn"
+        let link = "$root/bin/afterborn"
+        std.sys.Fs.make_dir_all(keg)?
+        std.sys.Fs.make_dir_all("$root/bin")?
+        write_new(file, "original", 448)?
+        std.sys.Fs.symlink(file, link)?
+        let plan = installation(file, false)?
+        let approved = std.sys.Fs.lstat(file)?
+        write_new("$root/other", "replaced", 448)?
+        std.sys.Fs.rename("$root/other", file)?
+        let .Err(first) = try manager_run(plan, approved, false) else { fail installation_changed() }
+        assert first.code == "CLI_CHANGED"
+        let replacement = std.sys.Fs.lstat(file)?
+        std.sys.Fs.remove(link)?
+        let .Err(second) = try manager_run(plan, replacement, false) else { fail installation_changed() }
+        assert second.code == "CLI_CHANGED"
+        assert std.sys.Fs.read_text(file)? == "replaced"
+    }
+}
+
+@tag("property")
+test "a release number is a stable version and cannot add a URL path or suffix" {
+    verify.property(seed: 173, trials: 128) { mut t =>
+        let value = "${t.pick(500)}.${t.pick(500)}.${t.pick(500)}"
+        let suffix = ["/more", "#x", "?key=x", "-dev", "+build", ".0", " ", "\n", "%2F"]
+        release_number(value) && !release_number("v$value") && !release_number("$value${suffix[t.pick(suffix.len())]}")
+    }
+}

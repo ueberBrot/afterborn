@@ -187,6 +187,44 @@ test("init explains how to name the current directory from its parent", ({
   expect(readFileSync(path.join(dst, "config"), "utf-8")).toBe("generated");
 });
 
+test("init names the exact path to correct and warns about uncommitted template changes", ({
+  world,
+}) => {
+  const { cli, commitAll, git, root } = world;
+  const src = path.join(root, "starter");
+  git(root, "init", "-b", "main", src);
+  writeFileSync(path.join(src, "config"), "committed");
+  commitAll(src, "first");
+
+  const init = (cwd: string, ...args: string[]) =>
+    cli(cwd, "init", ...args).stderr;
+
+  expect(init(root, "./starter")).toContain(
+    "afterborn init ./starter ./my-app"
+  );
+  expect(init(src, src)).toContain("Name the new project");
+  expect(init(root, "./missing", "./orders")).toContain(
+    "There is no template at ./missing."
+  );
+  expect(init(root, "./starter", "./nope/orders")).toMatch(
+    /nope"? does not exist/u
+  );
+  expect(init(root, "./starter", "./orders")).toContain("--dry-run");
+
+  writeFileSync(path.join(src, "config"), "draft");
+  const result = cli(root, "init", "./starter", "./orders", "--yes", "--json");
+
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    diagnostics: [{ code: "UNCOMMITTED_SOURCE", severity: "warning" }],
+  });
+  expect(readFileSync(path.join(root, "orders/config"), "utf-8")).toBe(
+    "committed"
+  );
+  expect(init(root, "./starter", "./orders", "--yes")).toContain(
+    "already exists and is not empty."
+  );
+});
+
 test("rejects an escaping link and preserves a preexisting destination", ({
   world,
 }) => {

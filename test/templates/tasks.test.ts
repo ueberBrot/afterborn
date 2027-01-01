@@ -1047,11 +1047,16 @@ test.for(["sha1", "sha256"])(
     expect(file.path).toBe("--report");
     expect(file.text).toBe("RIVER\n");
 
+    const previewBlob = (text: string) => {
+      const input = path.join(root, "preview");
+      writeFileSync(input, text);
+
+      return git(dir, "hash-object", "--no-filters", "--", input);
+    };
+
     const withText = (
       text: string,
-      blob = world
-        .run(dir, "git", ["hash-object", "--stdin"], text)
-        .stdout.trim(),
+      blob = previewBlob(text),
       digest = hash("sha256", text)
     ) => {
       const result = {

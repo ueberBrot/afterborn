@@ -1,41 +1,43 @@
 # Afterborn
 
-Create a project from a Git repository and bring in template changes later. Preview each update, keep local edits and resolve conflicts with Git.
+Your project has a history. Its template does too.
 
-## Install the CLI
+Afterborn starts a project from a Git repository. When the repository changes later, it merges the update into your project and keeps your own edits.
 
-Use Node 22.14 or newer and Git. Leave optional dependencies enabled so npm can install the native binary for your platform.
+## Install
 
 ```sh
 npm install -g @ueberbrot/afterborn
-afterborn doctor
-afterborn guide
 ```
 
-Afterborn runs on macOS 15 or newer on Apple silicon and on Linux with glibc 2.34 or newer on ARM64 or x86-64-v3.
+You need Git and Node 22.14 or later. Afterborn works on macOS 15 or later with Apple silicon and on Linux with glibc 2.34 or later. Without Node, use the [install script](https://github.com/ueberBrot/afterborn#install).
 
-## Try an update
-
-Start with a local Git repository at `./starter`. Check the Git identity you want to use for the first commit.
+## Use it
 
 ```sh
-afterborn init ./starter orders --dry-run
-afterborn init ./starter orders --yes
+afterborn init gh:team/starter orders
 cd orders
 ```
 
-After someone commits a change to the starter, review it in `orders`.
+When the template changes, look at the update and apply it.
 
 ```sh
-afterborn plan --save ../review.json
-afterborn diff --plan ../review.json
-afterborn update --plan ../review.json
+afterborn plan
+afterborn diff
+afterborn update
 ```
 
-For a private repository, give `init` the same SSH or HTTPS URL you use with Git. Keep credentials in your SSH agent or Git credential helper.
+If you and the template changed the same line, `plan` reports a conflict and your files stay as they are. You choose the result in Git.
 
-## Work with a coding agent
+## Connect your coding agent
 
-Run `afterborn guide agents` for the approval steps. Use `afterborn plan --agent` for a JSON preview. To connect an MCP host over standard input and output, run `afterborn mcp --root . --allow-source ../starter` inside `orders`.
+Run one of these commands in your project.
 
-[Read the guides and examples](https://github.com/ueberBrot/afterborn#readme).
+```sh
+claude mcp add afterborn -- afterborn mcp --allow-remote
+codex mcp add afterborn -- afterborn mcp --allow-remote
+```
+
+Your agent can then find and explain updates. It cannot change your project.
+
+`afterborn upgrade` gets the newest version and `afterborn uninstall` removes it. [Read the guides](https://github.com/ueberBrot/afterborn#learn-more).

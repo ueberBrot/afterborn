@@ -222,7 +222,6 @@ for (const [name, action] of [
       .some(
         (step) =>
           step.if === undefined &&
-          step.env?.AFTERBORN_SITE_RELEASE === fromStep("version") &&
           isDeepStrictEqual(step.run?.trim().split("\n"), [
             "bun run vp run site:check",
             "bun run vp run site:build",

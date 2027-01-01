@@ -36,18 +36,18 @@ describe("Interactive service update", () => {
     ]);
   });
 
-  it.each([story.stages.template.name, story.base.name])(
-    "takes a clean change for %s without a false conflict",
-    (name) => {
-      const selected = advance(advance(begin(), name));
+  it.each([
+    [story.stages.template.name, "agreed"],
+    [story.base.name, "incoming"],
+  ])("explains why %s merges cleanly as %s", (name, step) => {
+    const selected = advance(advance(begin(), name));
 
-      expect(selected).toStrictEqual({
-        ...story.stages.template,
-        step: "agreed",
-      });
-      expect(advance(selected).name).toBe(story.stages.template.name);
-    }
-  );
+    expect(selected).toStrictEqual({
+      ...story.stages.template,
+      step,
+    });
+    expect(advance(selected).name).toBe(story.stages.template.name);
+  });
 
   it("preserves valid local names and all three resolution choices", () => {
     for (let length = 2; length <= 48; length += 1) {

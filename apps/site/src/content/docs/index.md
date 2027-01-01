@@ -1,79 +1,71 @@
 ---
-title: Update your first project
-description: Start from a local Git repository, change a file, then bring in a template update without losing your edit.
+title: Create your first project
+description: Start a project from a Git repository, change it, then bring in a template update and keep your change.
 sidebar:
   label: First project
 ---
 
-A template gives you a starting point. A month later, it might have a fix you want. Afterborn compares your project with the old and new templates. You can review the result before you change any files.
+You will make a small template, start a project from it, and update that project. [Install Afterborn](./install.mdx) first, then open an empty folder.
 
-This example uses two local Git repositories. You need [Afterborn](./install.md) on your path and a Git identity for commits. Start in a new, empty directory.
+## Make a template
 
-## Make a starter
-
-Create a service with a five-second timeout. Leave a few lines between the settings so Git can merge changes to each one.
+Any Git repository can be a template. This one has a single file.
 
 ```sh
 git init -q -b main starter
-cat > starter/service.conf <<'EOF'
+cat > starter/service.conf <<'EOT'
 name=example
 host=localhost
 port=8080
 retries=2
 timeout=5
-EOF
+EOT
 git -C starter add service.conf
 git -C starter commit -qm "Start the service"
 ```
 
-## Create your own project
+If Git asks who you are, set `git config --global user.name` and `git config --global user.email`. Then run the commit again.
 
-Look at the file list first. The second command creates `orders` with its own Git history. The starter keeps its original commits.
+## Start your project
 
 ```sh
-afterborn init ./starter ./orders --dry-run
 afterborn init ./starter ./orders --yes
 cd orders
-afterborn list
 ```
 
-Afterborn names the first source `app`. The file `afterborn.toml` describes what to follow. The file `afterborn.lock` records the accepted source revision. Keep both files in Git.
+`orders` is a new Git repository with your file and two more. `afterborn.toml` names the template, and `afterborn.lock` records the version that you use. To see the files before you create the project, use `--dry-run` instead of `--yes`.
 
-## Change the same file in both repositories
+## Change both sides
 
-Give the project a name. Set a longer timeout in the starter.
+Rename the service in your project. Then change the timeout in the template.
 
 ```sh
 sed 's/name=example/name=orders/' service.conf > renamed
 mv renamed service.conf
-git commit -qm "Name the service" -- service.conf
+git commit -qam "Name the service"
 
 sed 's/timeout=5/timeout=10/' ../starter/service.conf > ../starter/edited
 mv ../starter/edited ../starter/service.conf
-git -C ../starter commit -qm "Extend the timeout" -- service.conf
+git -C ../starter commit -qam "Extend the timeout"
 ```
 
-## Review the result
+## Get the update
 
-A plan describes the proposed update. Save it outside your checkout. Use a new filename for each review.
+Look first. These commands change nothing.
 
 ```sh
-afterborn plan --save ../timeout.json
-afterborn diff --plan ../timeout.json
-git status --short
+afterborn plan
+afterborn diff
 ```
 
-The diff changes the timeout. Your working tree stays clean. The plan belongs to this checkout and [expires seven days after the last save of its ID](./updates.md#when-a-review-expires).
-
-## Apply the plan
+Then apply the update.
 
 ```sh
-afterborn update --plan ../timeout.json
-afterborn check --frozen
+afterborn update --yes
 cat service.conf
 ```
 
-The new commit has your service name and the starter's longer timeout.
+You keep your name and get the new timeout.
 
 ```ini
 name=orders
@@ -83,4 +75,4 @@ retries=2
 timeout=10
 ```
 
-If both edits touch the same line, Afterborn reports a conflict. [Try a conflict and resolve it](./conflicts.md) with the same two repositories. If a command fails, read its [exit code and recovery steps](./diagnostics.md).
+Next, [resolve a conflict](./conflicts.md) in the same project, or [connect your coding agent](./agents.mdx).

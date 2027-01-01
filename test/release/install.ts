@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,13 +11,13 @@ import {
 import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
-import { text } from "node:stream/consumers";
 
 import {
   archives,
   checkedArchive,
   fileDigest,
   host,
+  installer,
   packed,
   product,
   program,
@@ -28,7 +27,7 @@ import {
   writeJson,
 } from "../../scripts/release/archive.ts";
 import { verifyBundles } from "../../scripts/release/pack.ts";
-import { supervise } from "../support/loopback.ts";
+import { run as execute } from "../support/command.ts";
 import { connectMcp } from "../support/mcp.ts";
 import { parseReply } from "../support/protocol.ts";
 import { fixture } from "../support/world.fixture.ts";
@@ -102,8 +101,11 @@ const unpack = async (world: World) => {
 
   const directory = path.join(world.root, "installed bin");
 
+  const script = path.join(archives, installer);
+  assert.equal(fileDigest(script), fileDigest(path.join(root, installer)));
+
   const result = world.run(world.root, "/bin/sh", [
-    path.join(root, "install.sh"),
+    script,
     "--from",
     archives,
     "--version",
@@ -116,6 +118,22 @@ const unpack = async (world: World) => {
   const binary = path.join(directory, program);
   assert.equal(fileDigest(binary), meta.binarySha256);
   await example(world, directory, binary);
+
+  const manage = (...args: string[]) => {
+    const response = world.run(directory, binary, [...args, "--json", "--yes"]);
+
+    assert.equal(response.status, 0, response.stderr || response.stdout);
+
+    return parseReply(response.stdout, response.status, args[0]);
+  };
+
+  assert.equal(
+    manage("upgrade", "--from", archives, "--version", version).status,
+    "ok"
+  );
+  assert.equal(fileDigest(binary), meta.binarySha256);
+  assert.equal(manage("uninstall").status, "ok");
+  assert.ok(!existsSync(binary));
 
   return meta;
 };
@@ -143,41 +161,41 @@ const install = async (
 
   const env = {
     ...world.env,
+    PATH: `${path.dirname(process.execPath)}${path.delimiter}${world.env.PATH}`,
     npm_config_cache: path.join(cwd, "npm-cache"),
     npm_config_registry: url,
     npm_config_fetch_retries: "0",
     npm_config_userconfig: "/dev/null",
     npm_config_update_notifier: "false",
     BUN_INSTALL_CACHE_DIR: path.join(cwd, "bun-cache"),
+    BUN_INSTALL: prefix,
+    BUN_INSTALL_GLOBAL_DIR: path.join(prefix, "install", "global"),
+    BUN_INSTALL_BIN: path.join(prefix, "bin"),
+    BUN_CONFIG_REGISTRY: url,
   };
 
   const flags =
     packageManager === "npm" ? ["--no-audit", "--no-fund"] : ["--no-progress"];
 
   if (mode === "global") {
-    assert.equal(packageManager, "npm");
-    flags.push("-g", product, "--prefix", prefix);
+    flags.push("-g", product);
+
+    if (packageManager === "npm") {
+      flags.push("--prefix", prefix);
+    }
   } else if (mode === "omitted") {
     flags.push("--omit=optional");
   }
 
-  const child = spawn(
+  await execute(
+    cwd,
     packageManager,
     ["install", "--ignore-scripts", `--registry=${url}`, ...flags],
-    { cwd, env, timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] }
+    env,
+    { signal: AbortSignal.timeout(60_000) }
   );
 
-  supervise(world.resources, child);
-
-  const [out, error] = await Promise.all([
-    text(child.stdout),
-    text(child.stderr),
-    once(child, "close"),
-  ]);
-
-  assert.equal(child.exitCode, 0, error || out);
-
-  return { cwd, cli };
+  return { cwd, cli, env };
 };
 
 const bunOnly = (world: World, cwd: string) => {
@@ -210,7 +228,7 @@ const checkInstall = async (
   expected: string,
   mode: "local" | "global" = "local"
 ) => {
-  const { cwd, cli } = await install(world, url, manager, mode);
+  const { cwd, cli, env } = await install(world, url, manager, mode);
   const { resolve } = createRequire(realpathSync(cli));
   const native = resolve(`${host().package}/package.json`);
   const binary = path.join(path.dirname(native), program);
@@ -231,7 +249,32 @@ const checkInstall = async (
     await example(world, cwd, cli);
   }
 
-  if (mode === "global") {
+  const manage = async (command: "upgrade" | "uninstall") => {
+    const status = mode === "global" ? 0 : 5;
+
+    const response = await execute(
+      cwd,
+      manager === "bun" ? "bun" : cli,
+      [...(manager === "bun" ? [cli] : []), command, "--yes", "--agent"],
+      env,
+      { status, signal: AbortSignal.timeout(60_000) }
+    );
+
+    const reply = parseReply(response, status, command);
+
+    if (reply.status === "error") {
+      assert.equal(reply.diagnostics[0]?.code, "MANAGED_INSTALL");
+    } else {
+      assert.ok(reply.command === "upgrade" || reply.command === "uninstall");
+      assert.equal(reply.result.manager, manager);
+    }
+  };
+
+  await manage("upgrade");
+  assert.equal(fileDigest(binary), expected);
+
+  if (mode === "global" && manager === "npm") {
+    const meta = readFileSync(native);
     writeJson(native, {
       name: host().package,
       version: version === "0.0.0" ? "0.0.1" : "0.0.0",
@@ -240,8 +283,12 @@ const checkInstall = async (
     assert.equal(result.status, 125);
     assert.match(result.stderr, /VERSION.*Reinstall/u);
     assert.equal(result.stdout, "");
+    writeFileSync(native, meta);
   }
 
+  await manage("uninstall");
+  assert.equal(existsSync(cli), mode === "local");
+  assert.equal(existsSync(binary), mode === "local");
   process.stdout.write(
     `${manager} (${mode}) installed and ran ${product}@${version} on ${host().id}\n`
   );
@@ -267,6 +314,7 @@ const main = async () => {
   const meta = await unpack(world);
   const server = await registry(world);
   await checkInstall(world, server.url, "npm", meta.binarySha256, "global");
+  await checkInstall(world, server.url, "bun", meta.binarySha256, "global");
   await checkInstall(world, server.url, "npm", meta.binarySha256);
   await checkInstall(world, server.url, "bun", meta.binarySha256);
   assert.ok(server.requests.includes(`${host().package}/-/package.tgz`));

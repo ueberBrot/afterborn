@@ -321,11 +321,15 @@ describe("ordered package publication", () => {
   });
 });
 
-const downloads = (suffix = "") => {
+const downloads = (
+  suffix = "",
+  script = readFileSync("install.sh", "utf-8")
+) => {
   const files = new Map<string, string>(
     targets.map((item) => [archiveName(item), item.id + suffix])
   );
 
+  files.set("install.sh", script);
   files.set(
     "SHA256SUMS.txt",
     [...files]
@@ -607,6 +611,19 @@ describe("site installation targets", () => {
         );
       })
     );
+  });
+
+  it("checks the released installer against the source even when all download checksums agree", async () => {
+    const changed = downloads("", "unexpected script");
+
+    await expect(
+      pagesRelease(
+        settings,
+        current,
+        sha,
+        live(undefined, changed.assets, { files: changed.files })
+      )
+    ).rejects.toThrow("Published installer differs");
   });
 
   it("refuses a missing or changed installer and stale or damaged npm packages", async () => {

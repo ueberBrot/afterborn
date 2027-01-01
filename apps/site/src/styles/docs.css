@@ -1,4 +1,5 @@
 @import "./tokens.css";
+@import "./motion.css";
 
 :root {
   --sl-font: var(--body);
@@ -83,6 +84,80 @@ h1#_top {
 a[aria-current="page"] {
   font-weight: 600;
 }
+.sidebar-content a,
+starlight-toc a {
+  transition:
+    color var(--fade) ease,
+    background-color var(--fade) ease;
+}
+.sl-markdown-content :is(h2, h3):target {
+  animation: arrive 1.6s ease;
+}
+@keyframes arrive {
+  0%,
+  35% {
+    color: var(--ruby);
+  }
+}
+site-search dialog {
+  opacity: 0;
+  transform: translateY(-0.6rem) scale(0.98);
+  transition:
+    opacity var(--fade) ease,
+    transform var(--move) var(--ease-out),
+    display var(--fade) allow-discrete,
+    overlay var(--fade) allow-discrete;
+}
+site-search dialog::backdrop {
+  opacity: 0;
+  transition:
+    opacity var(--fade) ease,
+    display var(--fade) allow-discrete,
+    overlay var(--fade) allow-discrete;
+}
+site-search dialog[open],
+site-search dialog[open]::backdrop {
+  opacity: 1;
+  transform: none;
+}
+@starting-style {
+  site-search dialog[open] {
+    opacity: 0;
+    transform: translateY(-0.6rem) scale(0.98);
+  }
+  site-search dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+@media (width >= 50rem) {
+  header.header {
+    view-transition-name: header;
+  }
+  .sidebar-pane {
+    view-transition-name: sidebar;
+  }
+}
+@media (width < 50rem) {
+  .sidebar-pane {
+    opacity: 0;
+    transform: translateY(-0.6rem);
+    transition:
+      opacity var(--fade) ease,
+      transform var(--move) var(--ease-out),
+      display var(--fade) allow-discrete,
+      overlay var(--fade) allow-discrete;
+  }
+  .sidebar-pane:popover-open {
+    opacity: 1;
+    transform: none;
+  }
+  @starting-style {
+    .sidebar-pane:popover-open {
+      opacity: 0;
+      transform: translateY(-0.6rem);
+    }
+  }
+}
 @media (width < 36rem) {
   .sl-markdown-content table :is(th, td) {
     padding-inline: 0.48rem;
@@ -102,5 +177,126 @@ a[aria-current="page"] {
 @media (forced-colors: active) {
   a[aria-current="page"] {
     outline: 1px solid Highlight;
+  }
+}
+starlight-tabs {
+  display: block;
+}
+starlight-tabs > .tablist-wrapper {
+  overflow: hidden;
+  border: 1px solid var(--edge);
+  border-block-end: 0;
+  border-radius: 0.45rem 0.45rem 0 0;
+  background: #120e0f;
+}
+starlight-tabs [role="tablist"] {
+  --fade-size: 2.5rem;
+  position: relative;
+  padding-inline: 0.5rem;
+  border: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-padding-inline: var(--fade-size);
+  mask:
+    linear-gradient(black, black) no-clip subtract,
+    linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100%
+      no-repeat no-clip,
+    linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100%
+      no-repeat no-clip;
+  animation:
+    fade-start linear both,
+    fade-end linear both;
+  animation-timeline: scroll(self inline);
+  animation-range:
+    0 var(--fade-size),
+    calc(100% - var(--fade-size)) 100%;
+}
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes fade-start {
+  to {
+    --fade-start: var(--fade-size);
+  }
+}
+@keyframes fade-end {
+  from {
+    --fade-end: var(--fade-size);
+  }
+}
+starlight-tabs .tab {
+  flex: none;
+  margin: 0;
+}
+starlight-tabs .tab > [role="tab"] {
+  position: relative;
+  padding: 0.65rem 0.56rem;
+  border: 0;
+  color: var(--muted);
+  font: 550 0.98rem/1.4 var(--body);
+  outline-offset: -3px;
+  transition: color var(--fade) ease;
+}
+starlight-tabs .tab > [role="tab"][aria-selected="true"] {
+  color: var(--ink);
+  font-weight: 550;
+}
+starlight-tabs .tab > [role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0.56rem 0;
+  border-block-end: 2px solid var(--ruby);
+}
+@supports (anchor-name: --tab) {
+  starlight-tabs [role="tablist"] {
+    anchor-scope: --tab;
+  }
+  starlight-tabs .tab > [role="tab"][aria-selected="true"] {
+    anchor-name: --tab;
+  }
+  starlight-tabs .tab > [role="tab"][aria-selected="true"]::after {
+    content: none;
+  }
+  starlight-tabs [role="tablist"]::after {
+    content: "";
+    position: absolute;
+    position-anchor: --tab;
+    inset-block-end: 0;
+    inset-inline: calc(anchor(self-start) + 0.56rem)
+      calc(anchor(self-end) + 0.56rem);
+    border-block-end: 2px solid var(--ruby);
+    transition: inset-inline var(--move) var(--ease-in-out);
+  }
+}
+starlight-tabs > [role="tabpanel"] {
+  margin-block-start: 0 !important;
+}
+starlight-tabs > [role="tabpanel"]:not([hidden]) {
+  animation: panel var(--fade) ease;
+}
+@keyframes panel {
+  from {
+    opacity: 0;
+  }
+}
+starlight-tabs .expressive-code:first-child pre {
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  starlight-tabs .tab > [role="tab"]:hover {
+    color: var(--ink);
+  }
+}
+@media (forced-colors: active) {
+  starlight-tabs .tab > [role="tab"][aria-selected="true"] {
+    color: Highlight;
   }
 }

@@ -21,6 +21,16 @@ const files = new Set(
 
 const read = (file: string) => readFileSync(path.join(dir, file), "utf-8");
 const index = "index.html";
+const card = readFileSync(path.join(dir, "card.png"));
+
+assert.equal(card.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+
+const width = card.readUInt32BE(16);
+const height = card.readUInt32BE(20);
+
+assert.deepEqual([width, height], [1280, 640]);
+
+assert.ok(card.length < 1_000_000, "The GitHub preview must be under 1 MB.");
 
 const page = (file: string) =>
   new URL(file.endsWith(index) ? file.slice(0, -index.length) : file, root);
@@ -56,6 +66,36 @@ const inspect = (file: string) => {
     page(canonical).href,
     file
   );
+
+  const meta = (key: string) => {
+    const tag = $(`head meta[property="${key}"], head meta[name="${key}"]`);
+    assert.equal(tag.length, 1, `${file} must have one ${key} tag.`);
+
+    return tag.attr("content") ?? "";
+  };
+
+  assert.equal(meta("og:url"), page(canonical).href, file);
+  assert.equal(meta("og:image"), new URL("card.png", root).href, file);
+  assert.equal(meta("og:image:width"), String(width), file);
+  assert.equal(meta("og:image:height"), String(height), file);
+  assert.ok(meta("og:image:alt").trim().length > 0, file);
+  assert.equal(meta("twitter:card"), "summary_large_image", file);
+  assert.equal(meta("twitter:image"), meta("og:image"), file);
+
+  $("main :is(p, td, li, dd) > :is(a, code)").each((_, element) => {
+    const { prev, next } = element;
+    const textContent = $(element).text();
+    const context = `${file} needs a space next to “${textContent}”.`;
+
+    if (prev?.nodeType === 3 && /^[-.]*\p{L}/u.test(textContent)) {
+      assert.doesNotMatch(prev.data, /[\p{L}.?!]$/u, context);
+    }
+
+    if (next?.nodeType === 3 && /\p{L}$/u.test(textContent)) {
+      assert.doesNotMatch(next.data, /^\p{L}/u, context);
+    }
+  });
+
   const ids = new Set<string>();
   $("[id]").each((_, element) => {
     const id = $(element).attr("id");
@@ -105,34 +145,14 @@ const inspect = (file: string) => {
   }
 
   if (file === index) {
-    const version = process.env.AFTERBORN_SITE_RELEASE;
-    const install = $("#install").text();
-    assert.doesNotMatch(install, /(?<!\d)0\.0\.0(?!\d)/u);
+    const commands = $("#install .command code")
+      .toArray()
+      .map((node) => $(node).text());
 
-    if (version === undefined || version === "") {
-      assert.match(install, /Build from source/u);
-      assert.doesNotMatch(
-        install,
-        /npm install|releases\/download|sh install\.sh/u
-      );
-    } else {
-      const downloads = $("#install .downloads");
-      const repository = "https://github.com/ueberBrot/afterborn";
-      assert.deepEqual(
-        [...downloads.find(".command code")].map((code) => $(code).text()),
-        [
-          `sh install.sh --version ${version}`,
-          `npm install -g @ueberbrot/afterborn@${version}`,
-        ]
-      );
-      assert.deepEqual(
-        [...downloads.find("a")].map((link) => $(link).attr("href")),
-        [
-          `${repository}/blob/v${version}/install.sh`,
-          `${repository}/releases/tag/v${version}`,
-        ]
-      );
-    }
+    assert.deepEqual(commands, [
+      "curl -fsSL https://github.com/ueberBrot/afterborn/releases/latest/download/install.sh | sh",
+      "npm install -g @ueberbrot/afterborn",
+    ]);
   }
 };
 
@@ -162,13 +182,22 @@ for (const { from, href, external } of targets) {
     assert.ok(external, message);
     assert.equal(target.protocol, "https:", message);
     assert.ok(
-      ["github.com", "blood-lang.org"].includes(target.hostname),
+      [
+        "github.com",
+        "blood-lang.org",
+        "copier.readthedocs.io",
+        "cookiecutter.readthedocs.io",
+        "cruft.github.io",
+        "go.dev",
+        "docs.gitlab.com",
+      ].includes(target.hostname),
       message
     );
     continue;
   }
 
   assert.ok(target.pathname.startsWith(prefix), message);
+
   const local = decodeURIComponent(target.pathname.slice(prefix.length));
   const name = target.pathname.endsWith("/") ? local + index : local;
   assert.ok(files.has(name), message);
@@ -226,14 +255,39 @@ try {
 assert.equal(
   guideCount,
   readdirSync("apps/site/src/content/docs").filter((file) =>
-    file.endsWith(".md")
+    /\.mdx?$/u.test(file)
   ).length
 );
 
+const llms = (name: string) => {
+  const content = read(name);
+  assert.doesNotMatch(content, /Section titled/u, name);
+
+  return content;
+};
+
+const brief = llms("llms.txt");
+
+for (const name of ["llms-small.txt", "llms-full.txt"]) {
+  assert.ok(brief.includes(new URL(name, root).href), `No link to ${name}.`);
+}
+
+const full = llms("llms-full.txt");
+const small = llms("llms-small.txt");
+
+assert.equal([...full.matchAll(/^# \S/gmu)].length >= guideCount, true);
+
+assert.ok(small.length < full.length * 0.8, "Keep llms-small.txt short.");
+
+for (const [, href = ""] of full.matchAll(/\]\((?<href>\/[^)#]*)/gu)) {
+  assert.ok(href.startsWith(prefix), href);
+  const local = href.slice(prefix.length);
+  assert.ok(files.has(href.endsWith("/") ? local + index : local), href);
+}
+
 for (const file of [
-  "examples/ci/github.yml",
-  "examples/ci/gitlab.yml",
-  "examples/ci/propose.sh",
+  "ci/gitlab.yml",
+  "ci/update.sh",
   "examples/service.toml",
   "examples/afterborn.toml",
   "packages/afterborn/schemas/v1.json",

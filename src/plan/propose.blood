@@ -66,10 +66,13 @@ pub fn target_lock(store: str, p: Project, selected: Vec<str>, fixed: Option<Pla
     target
 }
 
-pub fn propose(store: str, q: Request, p: Project, ws: Workspace) -> Preview
+pub fn propose(store: str, q: Request, p: Project, ws: Workspace, reviewed: Option<Plan> = .None) -> Preview
     needs { std.sys.Host } fails { Fault, std.sys.IoError } {
     preflight(p, ws)?
-    let fixed = saved(q, p, ws)?
+    let fixed = if reviewed is .Some(plan) {
+        if plan.base_head != p.head || plan.branch != ws.branch { fail stale() }
+        reviewed.clone()
+    } else { saved(q, p, ws)? }
     prepare_store(store, p)?
     verify_base(store, p, q.offline())?
     let selection = q.all("--source")
@@ -110,6 +113,7 @@ pub fn proposal_reply(q: Request, p: Project, ws: Workspace, store: str, preview
     let answer = if q.command == "update" && !q.has("--dry-run") { apply_plan(q, p, ws, store, preview)? }
         else { preview.reply() }
     answer.warnings = rule_warnings(preview.plan.sources)
+    if preview.plan.changed { for note in hook_warnings(p, preview.files)? { answer.warnings.push(note.clone()) } }
     if q.command == "diff" {
         let upstream = q.has("--upstream")
         let from = if upstream { p.lock.pristine_tree.clone() } else { p.head.clone() }

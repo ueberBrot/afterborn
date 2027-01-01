@@ -283,12 +283,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - *setup-cli
+      - uses: ./.github/actions/setup-typescript
+        with:
+          bun-only: "true"
+          cli-only: "true"
       - name: Check job identities and results on this run attempt
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: node scripts/release/ci.ts gate
+        run: bun --no-install scripts/release/ci.ts gate
 
   decision:
     name: Release decision
