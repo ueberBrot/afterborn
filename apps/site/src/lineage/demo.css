@@ -7,7 +7,76 @@
   display: none;
 }
 .rehearsal > div:first-child {
-  padding-block-start: clamp(0rem, 6.6vw, 5.6rem);
+  padding-block-start: 1.35rem;
+}
+.history {
+  display: block;
+  width: 100%;
+  margin-top: 1.6rem;
+  overflow: visible;
+}
+.history text {
+  fill: var(--ink);
+  font: 540 19px var(--body);
+}
+.history [data-release] text {
+  font: 430 16px var(--mono);
+  fill: var(--muted);
+}
+.history [data-release] {
+  stroke-width: 2;
+}
+.history :is(.local, .upstream, .bud) {
+  stroke: var(--faint);
+}
+.history :is(.bud, circle) {
+  fill: var(--surface);
+}
+.history :is([data-applied], [data-conflict]) :is(.upstream, .bud) {
+  stroke: var(--ruby);
+}
+.history :is([data-applied], [data-conflict]) :is(.bud, circle.upstream) {
+  fill: var(--ruby);
+}
+.history [data-applied] .local {
+  stroke: var(--ink);
+}
+.history [data-applied] circle.local {
+  fill: var(--ink);
+}
+.history [data-conflict] .knot circle {
+  fill: var(--ruby);
+}
+.history [data-release]:not([data-conflict]) .knot {
+  opacity: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .rehearsal:not(:has(:focus-visible))
+    .history
+    :is(.local, .upstream, .bud, .knot) {
+    transition:
+      stroke 180ms ease,
+      fill 180ms ease,
+      opacity 150ms ease;
+  }
+}
+@media (width < 35rem) {
+  .history [data-release] text {
+    font-size: 19px;
+  }
+  .history text {
+    font-size: 23px;
+  }
+}
+.rehearsal[data-step] :is(.decisions, .edit, .removed) {
+  transition: opacity var(--move) ease;
+
+  @starting-style {
+    opacity: 0;
+  }
+}
+.code-line {
+  transition: background-color var(--fade) ease;
 }
 .example {
   min-width: 0;
@@ -17,7 +86,6 @@
   border: 1px solid var(--edge);
   border-radius: 0.7rem;
   overflow: clip;
-  box-shadow: 0 1.5rem 3rem -2.45rem #000b;
 }
 .file-title {
   display: flex;

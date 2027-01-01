@@ -29,11 +29,18 @@ priv fn repair(code: str, message: str) -> str {
         "STALE_PLAN" | "REVISION_REVIEW" => "Save a fresh plan outside the project. Inspect its diff and get approval for that exact plan.",
         "RECOVERY_REQUIRED" | "RESOLUTION_CHANGED" | "UNRESOLVED" | "OUT_OF_SCOPE" | "LOCK_CHANGED" =>
             "Inspect the operation and the Git index. Preserve any edits, then follow the recovery guide for this operation.",
+        "CONFIRMATION_REQUIRED" => "Run the same command with --dry-run to see the changes. Then run it with --yes to apply them.",
+        "CONFLICTS_PREDICTED" => "Ask the user to run afterborn update --allow-conflicts in a terminal and to resolve the conflicts in Git.",
+        "BUSY" if message == PENDING_UPDATE =>
+            "Resolve the conflicts and stage the files with git add. Then run afterborn update --continue. To cancel, run afterborn update --abort.",
+        "BUSY" if message == LINKED_UPDATE => "Find the worktree with git worktree list. Finish or cancel the update there first.",
         "NOT_PENDING" | "BUSY" => "Inspect the active worktree. Wait for other Git operations to finish before trying again.",
         "NOT_A_PROJECT" | "NO_BASE" => "Open a generated project. For an existing repository, review adoption from a known historical baseline.",
         "REMOTE_UNAVAILABLE" | "INVALID_REMOTE" => "Verify the clone URL and the host's credential helper or SSH key outside Afterborn. Keep secrets out of URLs.",
         "OFFLINE_MISS" => "Review the configured source, then refresh it from an authorized online session.",
-        "SOURCE_UNAVAILABLE" | "OBJECT_UNAVAILABLE" | "BASE_UNAVAILABLE" | "UNKNOWN_REF" =>
+        "SOURCE_UNAVAILABLE" => "Check the path or URL for typing errors. For a template on a Git server, use its clone URL, for example https://github.com/OWNER/REPO.",
+        "UNKNOWN_REF" => "Check the name in --ref or --version-range. Run git ls-remote with the template URL to list its branches and tags.",
+        "OBJECT_UNAVAILABLE" | "BASE_UNAVAILABLE" =>
             "Check the selected source and revision. Restore missing historical objects before planning again.",
         "INVALID_CONFIG" | "UNKNOWN_KEY" | "INVALID_POLICY" | "INVALID_BINDING" | "OVERLAPPING_PATH" | "OVERLAPPING_KEYS" =>
             "Check afterborn.toml for duplicate claims, misspelled settings and missing source IDs. Give each file or key one owner.",
@@ -61,10 +68,14 @@ priv fn repair(code: str, message: str) -> str {
             "Run from the parent directory and name the destination. For example, if you ran afterborn init ../starter . inside orders, run afterborn init ./starter ./orders from its parent.",
         "UNSAFE_PATH" | "PATH_ALIAS" | "CONTROL_COLLISION" | "RECIPE_COLLISION" =>
             "Use distinct project-relative paths. Exclude or rename reserved entries and keep link targets within the generated tree.",
-        "PROJECT_OWNED" | "UNTRACKED_COLLISION" | "DESTINATION_EXISTS" =>
+        "DESTINATION_EXISTS" => "Choose another destination, for example afterborn init SOURCE ./my-app, or empty this folder first.",
+        "PLAN_EXISTS" => "Pass a new file name to --save, for example ../review-2.json.",
+        "PROJECT_OWNED" | "UNTRACKED_COLLISION" =>
             "Keep the existing file safe. Choose a different destination or explicitly review its ownership.",
         "IO_ERROR" => "Verify free disk space and read/write permissions for this project and the temporary directory.",
-        "MCP_SCOPE" | "MCP_APPROVAL" => "Ask the host to review the workspace and start a session with the required exact grant.",
+        "MCP_SCOPE" => "Ask the user to restart the MCP server. A local template needs --allow-source FOLDER. A template on a Git server needs --allow-remote.",
+        "MCP_APPROVAL" if message == UNREVIEWED_PLAN => "Call the plan tool and show the new plan to the user. After they approve it, pass its planId to apply_plan. Each plan works once.",
+        "MCP_APPROVAL" => "Ask the user to review the current state and to restart the MCP server with a matching approval.",
         "MCP_TRANSPORT" => "Start afterborn mcp with a stdio client. Send one bounded JSON-RPC message per line.",
         _ => if message.contains(". ") { std.text.splitn(message, ". ", 2)[1].clone() }
              else { "Inspect the relevant command options and correct the named input before retrying." },
@@ -88,7 +99,7 @@ pub fn diagnostic(r: Reply, command: str) -> Diagnostic {
         r.code == "RECOVERY_REQUIRED" || r.code == "BUSY" || r.code == "RESOLUTION_CHANGED" ||
         r.code == "INTERRUPTED" || r.code == "DESTINATION_CHANGED" || r.code == "PUBLISH_RACE" ||
         (command == "update" || command == "init" || command == "adopt" || command == "add" || command == "remove" || command == "propose") &&
-        (r.status == 1 || r.status == 6 || r.status == 7 || r.status == 130 && r.code != "CANCELLED") ||
+        (r.status == 1 || r.status == 6 && r.code != "SOURCE_UNAVAILABLE" && r.code != "UNKNOWN_REF" || r.status == 7 || r.status == 130 && r.code != "CANCELLED") ||
         r.code == "LOCK_CHANGED" || r.code == "UNRESOLVED" || r.code == "UNSTAGED_EDITS" || r.code == "OUT_OF_SCOPE"
     Diagnostic { code: r.code.clone(), message: r.text.clone(), fix: repair(r.code, r.text),
         project_state: if inspect { "inspect" } else { "unchanged" } }
@@ -116,6 +127,8 @@ test "recovery, lost responses and input declaration errors have specific remedi
     assert repair("UNSTAGED_EDITS", "").contains("--continue")
     assert !repair("ANSWER_CYCLE", "").contains("--data")
     assert repair("BOUND_ANSWER", "").contains("upstream")
+    assert repair("BUSY", PENDING_UPDATE).contains("--abort") && !repair("BUSY", LINKED_UPDATE).contains("--abort")
+    assert repair("MCP_SCOPE", "").contains("--allow-source") && repair("MCP_APPROVAL", UNREVIEWED_PLAN).contains("planId")
 }
 
 test "stale reviews point to the ID in the matching preview" {

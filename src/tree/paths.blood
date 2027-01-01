@@ -60,6 +60,15 @@ pub fn optional_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fai
     }
 }
 
+pub fn shown(path: str) -> str {
+    if path.is_empty() { return quote(path) }
+    for c in path.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= '\u{c0}' && c <= '\u{24f}' ||
+            c == '.' || c == '_' || c == '-' || c == '/' || c == '+' || c == '@') { return quote(path) }
+    }
+    path.clone()
+}
+
 pub fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.starts_with("/") { return path.clone() }
     "${std.sys.Fs.resolve(".")?}/$path"

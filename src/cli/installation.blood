@@ -1,0 +1,180 @@
+namespace afterborn
+
+const CLI_PACKAGE: str = "@ueberbrot/afterborn"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Installation {
+    path: str,
+    manager: str,
+    @std.Json(omit_empty) launcher: str = "",
+    current_version: str = VERSION,
+    @std.Json(omit_empty) target_version: str = "",
+    argv: Vec<str> = [],
+    outcome: str = "preview",
+}
+
+priv fn use_package_manager() -> Fault {
+    problem(5, "MANAGED_INSTALL", "This copy belongs to a project or an unrecognized package layout. Update or remove Afterborn with its original package manager. Run afterborn guide install for examples.")
+}
+
+priv fn brew_installation(path: str, upgrade: bool) -> Installation needs { std.sys.Fs } fails { Fault } {
+    let parts = std.text.splitn(path, "/Cellar/afterborn/", 2)
+    if parts.len() != 2 { fail use_package_manager() }
+    let keg = std.text.splitn(parts[1], "/", 2)
+    if keg.len() != 2 { fail use_package_manager() }
+    let launcher = "${parts[0]}/bin/afterborn"
+    let active = std.sys.Fs.resolve(launcher) ?? fail use_package_manager()
+    if keg[1].starts_with("libexec/lib/node_modules/") {
+        if !active.starts_with("${parts[0]}/Cellar/afterborn/${keg[0]}/") { fail use_package_manager() }
+    } else if active != path || !"bin/afterborn libexec/afterborn libexec/bin/afterborn".split(" ").contains(keg[1]) {
+        fail use_package_manager()
+    }
+    let verb = if upgrade { "upgrade" } else { "uninstall" }
+    Installation { path: path.clone(), manager: "homebrew", launcher, argv: ["${parts[0]}/bin/brew", verb, "afterborn"] }
+}
+
+priv fn linked_installation(path: str, root: str, bin: str) -> bool needs { std.sys.Fs } {
+    let launcher_dir = "$root/node_modules/$CLI_PACKAGE"
+    let launcher = std.sys.Fs.resolve("$bin/afterborn") ?? return false
+    if launcher != (std.sys.Fs.resolve("$launcher_dir/dist/command.js") ?? "") { return false }
+    let target = if std.os.target() is .MacOs { "darwin-arm64" }
+        else if std.os.host_cpu() is .Aarch64 { "linux-arm64" } else { "linux-x64" }
+    for folder in ["$launcher_dir/dist", launcher_dir, "$root/node_modules/@ueberbrot", root.clone()] {
+        let package = "$folder/node_modules/$CLI_PACKAGE-$target"
+        if (try optional_stat("$package/package.json")) is .Ok(.None) { continue }
+        return (std.sys.Fs.resolve("$package/afterborn") ?? "") == path
+    }
+    false
+}
+
+priv fn node_installation(path: str, upgrade: bool) -> Installation needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let name = if upgrade { "$CLI_PACKAGE@latest" } else { CLI_PACKAGE }
+    let parts = std.text.splitn(path, "/lib/node_modules/", 2)
+    if parts.len() == 2 && linked_installation(path, "${parts[0]}/lib", "${parts[0]}/bin") {
+        let verb = if upgrade { "install" } else { "uninstall" }
+        let prefix = if parts[0].is_empty() { "/" } else { parts[0].clone() }
+        return Installation { path: path.clone(), manager: "npm", launcher: "${parts[0]}/bin/afterborn",
+            argv: ["npm", "--prefix", prefix, verb, "--global", "--ignore-scripts", name] }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let base = std.sys.Env.var_non_empty("BUN_INSTALL") ?? "$home/.bun"
+    let root = std.sys.Env.var_non_empty("BUN_INSTALL_GLOBAL_DIR") ?? "$base/install/global"
+    let bin = std.sys.Env.var_non_empty("BUN_INSTALL_BIN") ?? "$base/bin"
+    if root.starts_with("/") && bin.starts_with("/") && linked_installation(path, root, bin) {
+        let verb = if upgrade { "add" } else { "remove" }
+        return Installation { path: path.clone(), manager: "bun", launcher: "$bin/afterborn",
+            argv: ["bun", verb, "--global", "--ignore-scripts", name] }
+    }
+    fail use_package_manager()
+}
+
+priv fn platform_package(path: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? return true
+    let file = "$dir/package.json"
+    if (try optional_stat(file)) is .Ok(.None) { return false }
+    let manifest = std.sys.Fs.read_regular_bounded_nofollow(file, 1_048_576) ?? return true
+    let text = manifest.to_str() ?? return true
+    let doc = std.json.Value.parse(text) ?? return true
+    let field = doc.get("name") ?? return false
+    let name = field.as_str() ?? return true
+    name.starts_with("$CLI_PACKAGE-")
+}
+
+priv fn installation(path: str, upgrade: bool) -> Installation needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    if path.contains("/Caskroom/") || path.starts_with("/nix/store/") { fail use_package_manager() }
+    if path.contains("/Cellar/") { return brew_installation(path, upgrade)? }
+    if path.contains("/node_modules/") { return node_installation(path, upgrade)? }
+    if platform_package(path) { fail use_package_manager() }
+    if !path.ends_with("/afterborn") {
+        fail problem(5, "CLI_RENAMED", "The running program is not named afterborn. Use the original installer or manage this renamed file yourself.")
+    }
+    Installation { path: path.clone(), manager: "native" }
+}
+
+priv fn manager_run(plan: Installation, info: std.sys.Stat, upgrade: bool) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Fault } {
+    let current = installation(plan.path, upgrade) ?? fail installation_changed()
+    if current.launcher != plan.launcher || current.argv != plan.argv ||
+        (std.sys.Fs.lstat(plan.path) ?? fail installation_changed()) != info { fail installation_changed() }
+    let argv = plan.argv
+    let cmd = std.sys.Command { args: argv.slice(1, argv.len()), cwd: "/", ..std.sys.command(argv[0]) }
+    let result = std.sys.Process.run_status(cmd) catch {
+        _ => fail problem(6, "MANAGER_UNAVAILABLE", "Could not run ${quote(argv[0])}. Check the package manager and run the command from --dry-run directly.")
+    }
+    if result.status != .Code(0) {
+        fail problem(6, "MANAGER_FAILED", "The package manager did not complete the request. Check the installation and run the command from --dry-run directly to see its output.")
+    }
+    if upgrade {
+        let version = installed_version(plan.launcher, plan.manager == "bun")
+        if !version.is_empty() { return version }
+        fail problem(6, "MANAGER_INCOMPLETE", "${plan.manager} finished, but ${quote(plan.launcher)} cannot report its version. Reinstall Afterborn with ${plan.manager} and include optional dependencies.")
+    }
+    if (try optional_stat(plan.launcher)) is .Ok(.None) && (try optional_stat(plan.path)) is .Ok(.None) { return "" }
+    fail problem(6, "MANAGER_INCOMPLETE", "${plan.manager} finished, but removal could not be verified. Check ${quote(plan.launcher)} and ${quote(plan.path)} with ${plan.manager}.")
+}
+
+priv fn Installation.describe(plan: Installation, q: Request) -> str {
+    let file = quote(plan.path)
+    if !plan.argv.is_empty() {
+        let words = [std.os.shell_quote(arg) for arg in plan.argv]
+        return "${plan.manager} manages $file.\n  ${std.text.join(words, " ")}"
+    }
+    if q.command == "uninstall" { return "Remove $file. Keep projects, lock files and the local cache." }
+    let source = if q.has("--from") { "from ${quote(q.value("--from"))}" } else { "from GitHub" }
+    let target = if !plan.target_version.is_empty() { "Afterborn ${plan.target_version}" } else if q.has("--from") { "the local archive" } else { "the latest stable release" }
+    "Replace $file (Afterborn $VERSION) with $target $source."
+}
+
+priv fn Installation.reply(plan: Installation, message: str) -> Reply {
+    Reply { text: message.clone(), data: std.json.encode(plan) }
+}
+
+priv fn manage_installation(q: Request) -> Reply needs { std.sys.Host, ReleaseDownloads, Publish } fails { Fault } {
+    try {
+        let path = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+        let upgrade = q.command == "upgrade"
+        let plan = installation(path, upgrade)?
+        let info = std.sys.Fs.lstat(path)?
+        if plan.manager == "native" && (info.kind != .File || info.nlink != 1) {
+            fail problem(5, "CLI_LINKED", "The native installation is not a single regular file. Install a separate copy and manage any hard links yourself.")
+        }
+        if !plan.argv.is_empty() && (q.has("--version") || q.has("--from") || q.has("--check")) {
+            fail usage("This copy is managed by ${plan.manager}. Use upgrade --dry-run to see the command, or select a version with your package manager.")
+        }
+        plan.target_version = q.value("--version")
+        let text = plan.describe(q)
+        if q.has("--dry-run") { return plan.reply("Preview\n$text") }
+        if q.has("--check") {
+            let release = published_cli("")?
+            plan.target_version = release.version.clone()
+            let newer = newer_release(release.version)
+            plan.outcome = if newer { "available" } else { "current" }
+            let hint = if newer { "Run afterborn upgrade to install it." } else { "No upgrade is needed." }
+            return plan.reply("Installed $VERSION. Latest stable release ${plan.target_version}. $hint")
+        }
+        confirm(q, text)?
+        if !plan.argv.is_empty() {
+            plan.target_version = manager_run(plan, info, upgrade)?
+            if upgrade && plan.target_version == VERSION {
+                plan.outcome = "current"
+                return plan.reply("${plan.manager} kept Afterborn $VERSION.")
+            }
+        } else {
+            plan.target_version = change_native(path, info, q)?
+            if upgrade && plan.target_version.is_empty() {
+                plan.outcome = "current"
+                plan.target_version = VERSION
+                return plan.reply("Afterborn $VERSION is up to date.")
+            }
+        }
+        plan.outcome = if upgrade { "upgraded" } else { "uninstalled" }
+        let message = if !upgrade { "Removed Afterborn. Kept projects, lock files and the local cache." }
+            else if plan.manager == "native" { "Installed Afterborn ${plan.target_version} at ${quote(path)}." }
+            else { "Installed Afterborn ${plan.target_version} with ${plan.manager}." }
+        plan.reply("$message\nRestart any MCP clients that use Afterborn.")
+    } catch {
+        std.sys.IoError { .. } => fail problem(1, "CLI_ACCESS", "Cannot read or change the installation. Check permissions and free space in the executable directory, then use the installer if needed."),
+        _ => ?,
+    }
+}

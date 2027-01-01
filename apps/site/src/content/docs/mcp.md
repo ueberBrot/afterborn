@@ -1,79 +1,69 @@
 ---
-title: Connect the local MCP server
-description: Let an MCP client inspect one project over stdio and grant a single reviewed update or recovery action.
+title: MCP server
+description: Look up the tools and permissions of the Afterborn MCP server.
 sidebar:
   label: MCP server
 ---
 
-Use the same Afterborn executable that runs in your terminal. The server speaks JSON-RPC over standard input and output. Your client starts it as a child process. It needs no listening port.
-
-## Start with read access
-
-For the [first project](./index.md), give the host the project and its sibling starter. Use absolute paths in the client's settings. Replace `/work` with your own directory.
-
-```json
-{
-  "mcpServers": {
-    "afterborn": {
-      "command": "afterborn",
-      "args": ["mcp", "--root", "/work/orders", "--allow-source", "/work/starter"]
-    }
-  }
-}
-```
-
-If your host uses a different config format, give it the following command and arguments. Use the full path to the binary if your client can't find it.
+To connect Claude Code, Codex or another agent, see [coding agents](./agents.mdx). This page lists the tools and permissions.
 
 ```sh
-afterborn mcp --root /work/orders --allow-source /work/starter
+afterborn mcp --allow-remote
 ```
 
-One process serves one project. Repeat `--allow-source` for each external local input. The default session can read cached remote revisions. Add `--allow-remote` at launch only if the host may contact the project's remotes.
+The server works on one project and talks to the agent through standard input and output. It opens no network port.
 
-## Discover the tools
+## Tools
 
-Ask the client to list resources. Read `afterborn://guide/agents` first. The resource `afterborn://help/commands` contains the installed command catalog. For interruptions, read `afterborn://guide/recovery`.
-
-| Tool | Example arguments | Result |
+| Tool | What the agent gets | Arguments |
 | --- | --- | --- |
-| `status` | `{}` | Project state and pending operations |
-| `list` | `{}` | Accepted sources and revisions |
-| `explain` | `{"path":"service.conf"}` | File owner, source path and local changes |
-| `check` | `{}` | Frozen verification |
-| `outdated` | `{"sources":["app"]}` | Available revisions |
-| `plan` | `{"sources":["app"]}` | File actions and conflicts |
-| `diff` | `{"sources":["app"],"upstream":true}` | The incoming template diff |
-| `propose` | `{"sources":["app"]}` | Review text and patch without a new branch |
+| `status` | Local changes and unfinished updates | |
+| `list` | Templates and their versions | |
+| `outdated` | New template versions | `sources` |
+| `plan` | Files that would change, and conflicts | `sources` |
+| `diff` | The changed lines | `sources`, `upstream` |
+| `explain` | The template and the rule for a file | `path` |
+| `check` | Proof that the recorded state is complete | |
+| `propose` | Text and a patch for a pull request | `sources` |
+| `apply_plan` | One commit with the update. You get this tool only with the permission below. | `planId` |
 
-Omit `sources` for all sources. An empty list is invalid. A call can't grant itself a new root or additional permissions.
+`sources` is a list of template IDs, for example `["app"]`. Leave it out to use all templates. Set `upstream` to `true` to see the change in the template itself.
 
-## Read a tool reply
+The agent can also read the offline guide as MCP resources, for example `afterborn://guide/agents`. Results use the same [JSON format](./formats.md) as the CLI.
 
-Keep each request within 1 MiB. If a request exceeds that limit, the server rejects it and keeps reading. Split a large source list into smaller requests. For an unknown guide URI, call `resources/list` to find its current address.
+## Permissions
 
-1. Handle JSON-RPC errors first. Invalid arguments can return an error before the tool runs.
-2. Check `isError` on the tool result. If it's true, read the text in `content`. A result larger than 8 MiB returns only an error message. For a large diff, select fewer sources or run `afterborn diff` in the checkout.
-3. When `structuredContent` is present, read the [CLI reply](./formats.md) there. Check its status and diagnostics before using the result.
+| Option | What it allows |
+| --- | --- |
+| `--root DIR` | Use this project. The default is the current folder. |
+| `--allow-remote` | Fetch new versions of the templates in your project. Without it, the server uses the local cache and warns that newer versions can exist. |
+| `--allow-source DIR` | Read this local template folder. You can repeat it. |
+| `--allow-apply` | Commit a plan that the agent made in this session. |
 
-## Allow one saved plan
+An agent cannot change these options. You set them when you start the server.
 
-Save and [review a plan](./agents.md#pin-the-review) using the CLI in the project checkout. Keep the reviewed plan ID. Restart the server with the exact file you reviewed.
+## Apply an update
+
+With `--allow-apply`, the agent calls `plan` and passes the `planId` of the result to `apply_plan`. Each plan works once. The server refuses a plan in these cases:
+
+- Your project changed after the plan.
+- The update has a conflict. Run `afterborn update --allow-conflicts` in a terminal.
+- The template has a rewritten history, a moved tag or an older version. Review it with `afterborn plan --save`.
+- A [template task](./tasks.md) must run first.
+
+Your Git hooks do not run for this commit, because the update itself can change them.
+
+## Approve one saved plan
+
+For more control, review a saved plan and start the server with that file. Use this in place of `--allow-apply`.
 
 ```sh
-afterborn mcp --root /work/orders --allow-source /work/starter \
-  --approve-plan /work/review.json
+afterborn plan --save ../review.json
+afterborn mcp --approve-plan ../review.json
 ```
 
-The server now exposes `apply_plan`. The client supplies the previously approved ID in the tool arguments.
+The tool `apply_plan` then accepts only the `planId` from this file. If the update has conflicts, also add `--allow-conflicts`.
 
-```json
-{"planId":"APPROVED_ID"}
-```
+To let the agent finish or cancel a conflict, use `--approve-continue OPERATION_ID` or `--approve-abort OPERATION_ID`. You find the ID with `afterborn status`. Each session allows one of these actions.
 
-A plan that would open a conflict also needs `--allow-conflicts` at launch. Only the host can add this grant. The server doesn't run template tasks.
-
-## Continue or abort
-
-Inspect `status` and the Git index. After the user reviews a staged resolution, restart with `--approve-continue OPERATION_ID`. For an untouched conflict the user wants to cancel, use `--approve-abort OPERATION_ID` instead. Use the operation ID from status.
-
-Call `continue_update` or `abort_update` with `{"operationId":"OPERATION_ID"}`. Each session permits only one kind of write. If the worktree or staged resolution changes, review it again and obtain a new grant. See [recovery](./conflicts.md).
+The server never runs [template tasks](./tasks.md).

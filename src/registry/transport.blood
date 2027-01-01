@@ -44,49 +44,55 @@ priv fn transport_fault(err: http.ClientError) -> Fault {
     }
 }
 
-priv fn provider_request(url: str, auth: ProviderHeader) -> http.ClientRequest fails { Fault } {
+priv struct HttpDownload { status: u16, headers: http.ClientHeaders = http.ClientHeaders.new(), bytes: Vec<u8> = [] }
+
+priv fn get_response(request: http.ClientRequest, local: bool, limit: u64) -> HttpDownload
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let config = http.StreamConfig { allow_private_ips: local, max_head_bytes: 65_536, max_body_bytes: .Some(limit) }
+    let stream = http.HttpStream.open(request, config) catch { err => fail transport_fault(err) }
+    defer stream.close()
+    let page = HttpDownload { status: stream.status(), headers: stream.headers() }
+    if page.status == 200 {
+        page.bytes = stream.read_all_bytes() catch { err => fail transport_fault(err) }
+    }
+    move page
+}
+
+priv fn secure_get(url: str, limit: u64, binary: bool, auth: ProviderHeader = ProviderHeader {}, ca: str = "", local: bool = false)
+    -> HttpDownload needs { std.sys.Host, std.os.Libc, SecureHttp } fails { Fault } {
     if !url.starts_with("https://") { fail provider_unavailable() }
+    let duration: u64 = if binary { 180000 } else { 20000 }
     let request = http.ClientRequest.get(url)
-        .with_timeout(http.ClientTimeout { connect_ms: 8000, headers_ms: 20000, total_ms: 20000, idle_ms: 20000 })
-        .with_max_response_bytes(4_194_304)
+        .with_timeout(http.ClientTimeout { connect_ms: 8000, headers_ms: 20000, total_ms: duration, idle_ms: 20000 })
+        .with_max_response_bytes(limit)
     request.headers.append("User-Agent", "afterborn/$VERSION") catch { _ => fail provider_unavailable() }
-    request.headers.append("Accept", "application/json") catch { _ => fail provider_unavailable() }
+    let accept = if binary { "application/octet-stream" } else { "application/json" }
+    request.headers.append("Accept", accept) catch { _ => fail provider_unavailable() }
     if !auth.name.is_empty() {
         request.headers.append(auth.name, auth.value) catch { _ => fail provider_token_error() }
     }
-    move request
-}
-
-priv fn get_page(request: http.ClientRequest, local: bool) -> ProviderPage
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
-    let config = http.StreamConfig { allow_private_ips: local, max_head_bytes: 65_536, max_body_bytes: .Some(4_194_304) }
-    let stream = http.HttpStream.open(request, config) catch { err => fail transport_fault(err) }
-    defer stream.close()
-    let page = ProviderPage { status: stream.status(), headers: stream.headers() }
-    if page.status == 200 {
-        page.body = stream.read_all_text() catch { err => fail transport_fault(err) }
+    let trust = Trust { path: provider_trust(ca)?, system: ca.is_empty() }
+    let ignore = std.sys.ignore_sigpipe_scoped() catch { _ => fail provider_unavailable() }
+    defer ignore.restore()
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail provider_unavailable() }
+    defer signals.close() ?? ()
+    let .Some(fd) = std.sys.Signals.poll_fd(signals) else { fail provider_unavailable() }
+    let watch = fd.raw_fd()
+    let outcome = try {
+        provide { DiscoveryNet(watch), DiscoveryLookup(watch), VerifiedTls(move trust, signals) } {
+            get_response(request, local, limit)?
+        }
     }
-    move page
+    if pending_signal(watch) { fail discovery_cancelled() }
+    outcome?
 }
 
 pub layer ProviderTransport(move header: ProviderHeader, move ca: str, local: bool): Provider
     needs { std.sys.Host, std.os.Libc, SecureHttp } {
     fn get(url: str) -> ProviderPage fails { Fault } {
-        let trust = Trust { path: provider_trust(ca)?, system: ca.is_empty() }
-        let ignore = std.sys.ignore_sigpipe_scoped() catch { _ => fail provider_unavailable() }
-        defer ignore.restore()
-        let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail provider_unavailable() }
-        defer signals.close() ?? ()
-        let .Some(fd) = std.sys.Signals.poll_fd(signals) else { fail provider_unavailable() }
-        let watch = fd.raw_fd()
-        let request = provider_request(url, header)?
-        let outcome = try {
-            provide { DiscoveryNet(watch), DiscoveryLookup(watch), VerifiedTls(move trust, signals) } {
-                get_page(request, local)?
-            }
-        }
-        if pending_signal(watch) { fail discovery_cancelled() }
-        outcome?
+        let page = secure_get(url, 4_194_304, false, header, ca, local)?
+        let body = std.text.from_utf8(page.bytes) catch { _ => fail provider_error() }
+        ProviderPage { status: page.status, headers: move page.headers, body: move body }
     }
 }
 

@@ -28,6 +28,7 @@ export const product = "@ueberbrot/afterborn";
 export const root = path.resolve(import.meta.dirname, "../..");
 export const archives = path.join(root, "archives");
 export const program = "afterborn";
+export const installer = "install.sh";
 const maxBytes = 64 * 1024 * 1024;
 
 export const read = (file: string) => {

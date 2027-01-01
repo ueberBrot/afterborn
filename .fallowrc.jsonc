@@ -1,5 +1,6 @@
 {
   "$schema": "./node_modules/fallow/schema.json",
+  "dynamicallyLoaded": ["apps/site/plugins/*/*.{css,js}"],
   "ignoreBinaries": ["blood"],
-  "ignoreDependencies": ["eslint-plugin-sonarjs"],
+  "ignoreDependencies": ["eslint-plugin-sonarjs", "satteri"],
 }

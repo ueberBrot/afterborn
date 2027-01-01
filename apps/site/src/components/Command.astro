@@ -8,7 +8,7 @@ const { text, label = "Copy command" } = Astro.props;
 ---
 
 <div class="command">
-  <pre><code>{text}</code></pre>
+  <pre><code>{text.split(/(\s+)/u).map((word) => word.trim() ? <span>{word}</span> : word)}</code></pre>
   <button type="button" aria-label={label} data-copy hidden>
     <svg
       width="19"
@@ -49,16 +49,20 @@ const { text, label = "Copy command" } = Astro.props;
       try {
         await navigator.clipboard.writeText(code.textContent ?? "");
         feedback.textContent = "Copied";
-        button.dataset.copied = "true";
+        button.dataset.copied = "";
       } catch {
         delete button.dataset.copied;
         feedback.textContent = "Select the text to copy it";
       }
 
+      feedback.toggleAttribute("data-shown", true);
       timer = window.setTimeout(() => {
         delete button.dataset.copied;
-        feedback.textContent = "";
-      }, 2200);
+        feedback.toggleAttribute("data-shown", false);
+        timer = window.setTimeout(() => {
+          feedback.textContent = "";
+        }, 200);
+      }, 2000);
     });
   }
 </script>
@@ -83,6 +87,11 @@ const { text, label = "Copy command" } = Astro.props;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  .command code span {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: top;
+  }
   @media (width < 32rem) {
     .command pre {
       padding: 1rem 0 1rem 0.86rem;
@@ -103,9 +112,26 @@ const { text, label = "Copy command" } = Astro.props;
     display: grid;
     place-items: center;
   }
+  button {
+    transition:
+      color var(--fade) ease,
+      background-color var(--fade) ease,
+      transform var(--move) var(--ease-out);
+  }
+  button:active:not(:focus-visible) {
+    transform: scale(0.94);
+  }
+  :is(.copy, .tick) {
+    transform-box: fill-box;
+    transform-origin: center;
+    transition:
+      opacity var(--fade) ease,
+      transform var(--move) var(--ease-out);
+  }
   button[data-copied] .copy,
   button:not([data-copied]) .tick {
-    display: none;
+    opacity: 0;
+    transform: scale(0.8);
   }
   button[data-copied] {
     color: var(--sage);
@@ -119,9 +145,17 @@ const { text, label = "Copy command" } = Astro.props;
     color: var(--ink);
     background: var(--lifted);
     border-radius: 0.34rem;
-  }
-  .feedback:not(:empty) {
     padding: 0.3rem 0.6rem;
+    opacity: 0;
+    transform: translateY(0.3rem);
+    pointer-events: none;
+    transition:
+      opacity var(--fade) ease,
+      transform var(--move) var(--ease-out);
+  }
+  .feedback[data-shown] {
+    opacity: 1;
+    transform: none;
   }
   @container front (width < 20rem) {
     .command {

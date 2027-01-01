@@ -653,6 +653,14 @@ const proposal = z.union([
     .refine((row) => proposalState(row.plan) === row.outcome),
 ]);
 
+const installation = z.strictObject({
+  manager: z.enum(["native", "homebrew", "npm", "bun"]),
+  launcher: name.optional(),
+  path: name,
+  currentVersion: name,
+  argv: strings,
+});
+
 const answered = z.discriminatedUnion("command", [
   response("registry", catalog),
   response(
@@ -813,6 +821,17 @@ const answered = z.discriminatedUnion("command", [
   response(
     "guide",
     z.union([topic, z.strictObject({ topics: z.array(topic) })])
+  ),
+  response(
+    "upgrade",
+    installation.extend({
+      targetVersion: name.optional(),
+      outcome: z.enum(["preview", "available", "current", "upgraded"]),
+    })
+  ),
+  response(
+    "uninstall",
+    installation.extend({ outcome: z.enum(["preview", "uninstalled"]) })
   ),
 ]);
 

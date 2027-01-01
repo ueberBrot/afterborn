@@ -33,7 +33,6 @@ jobs:
       - name: Build the project site
         env:
           AFTERBORN_BASE: /afterborn
-          AFTERBORN_SITE_RELEASE: ${{ steps.release.outputs.version }}
         run: |
           bun run vp run site:check
           bun run vp run site:build

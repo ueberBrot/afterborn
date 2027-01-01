@@ -49,28 +49,29 @@ priv fn proposal_state(plan: Plan) -> str {
     "preview"
 }
 
-priv fn proposal_body(plan: Plan, owners: Vec<OwnerSummary>) -> str {
-    let body = "Update the selected sources on top of `${plan.base_head}`.\n"
+priv fn proposal_body(plan: Plan, old: Vec<Pin>, owners: Vec<OwnerSummary>) -> str {
+    let body = "New template version:\n"
     for change in plan.revisions {
-        body.push("\n- `${change.id}` (${change.kind})  `${change.from}` → `${change.to}`")
+        if change.kind == "unchanged" { continue }
+        body.push("\n- `${change.id}`: ${version_change(change, old, plan.sources, "`")}")
     }
     if !owners.is_empty() {
-        body.push("\n\n| Source | Paths | Merged | Preserved | Conflicts |\n| --- | ---: | ---: | ---: | ---: |")
+        body.push("\n\n| Template | Files | Merged with your edits | Kept as they are | Conflicts |\n| --- | ---: | ---: | ---: | ---: |")
         for row in owners {
             body.push("\n| `${row.source}` | ${row.paths} | ${row.merged} | ${row.preserved} | ${row.conflicts} |")
         }
     }
-    body.push("\n\nCheck the file diff and run project tests against the proposed commit before merging.")
+    body.push("\n\nReview the changed files and run your tests before you merge.")
     body
 }
 
-priv fn branch_commit(root: str, store: str, plan: Plan, title: str) -> str needs { std.sys.Host } fails { Fault } {
+priv fn branch_commit(root: str, store: str, plan: Plan, title: str, body: str) -> str needs { std.sys.Host } fails { Fault } {
     let sources = plan.selected_sources.clone()
     sources.sort()
     let scope: Vec<str> = [plan.branch.clone(), plan.base_head.clone(), plan.expected_tree.clone(), std.text.join(sources, ",")]
     let identity = blob_id(store, std.json.encode(scope))?
     let args: Vec<str> = ["-c", "commit.gpgSign=false", "commit-tree", plan.expected_tree.clone(), "-p", plan.base_head.clone(),
-        "-m", title.clone(), "-m", "Afterborn-Proposal: $identity"]
+        "-m", title.clone(), "-m", body.clone(), "-m", "Afterborn-Proposal: $identity"]
     let date = git(root, ["log", "-1", "--no-walk", "--no-show-signature", "--format=%cI", plan.base_head.clone(), "--"])?
     let env = [entry.clone() for entry in synthetic_env() if !entry.starts_with("GIT_AUTHOR_DATE=") && !entry.starts_with("GIT_COMMITTER_DATE=")]
     env.push("GIT_AUTHOR_DATE=$date")
@@ -134,9 +135,9 @@ pub fn branch_proposal(q: Request, p: Project, ws: Workspace, store: str, previe
     let subject = if plan.selected_sources.len() == 1 { plan.selected_sources[0].clone() } else { "project sources" }
     let title = "Update $subject with Afterborn"
     let report = BranchProposal { plan: plan.clone(), outcome: outcome.clone(), title: title.clone(),
-        body: proposal_body(plan, owners), owners: move owners, diff: reviewed_diff(store, p.head, preview.merged)? }
+        body: proposal_body(plan, p.lock.sources, owners), owners: move owners, diff: reviewed_diff(store, p.head, preview.merged)? }
     if outcome == "preview" {
-        report.commit = branch_commit(p.root, store, plan, title)?
+        report.commit = branch_commit(p.root, store, plan, title, report.body)?
         report.branch = "afterborn/update-${report.commit}"
         let _ = existing_branch(p.root, "refs/heads/${report.branch}", report.commit)?
         if q.has("--yes") { report.outcome = write_proposal(p, ws, store, preview, report)? }

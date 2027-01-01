@@ -19,6 +19,7 @@ import {
   checkedArchive,
   digest,
   fileDigest,
+  installer,
   materialize,
   packed,
   product,
@@ -231,6 +232,9 @@ const packageAll = async () => {
     ({ meta }) => `${meta.sha256}  ${meta.archive}`
   );
 
+  const script = read(path.join(root, installer));
+  nativeSums.push(`${digest(script)}  ${installer}`);
+
   const packageSums = await Promise.all([
     ...builds.map(async ({ files }, index) => {
       const target = targets[index];
@@ -246,6 +250,7 @@ const packageAll = async () => {
     .join("\n");
 
   verifyBundles(packed, checksums);
+  writeFileSync(path.join(archives, installer), script);
   writeFileSync(path.join(archives, sums), `${nativeSums.join("\n")}\n`);
 
   if (process.env.GITHUB_OUTPUT !== undefined) {

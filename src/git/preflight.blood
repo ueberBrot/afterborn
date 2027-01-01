@@ -14,6 +14,9 @@ pub fn Workspace.journal(ws: Workspace) -> str { "${ws.admin}/afterborn.pending.
 pub fn stale() -> Fault { problem(5, "STALE_PLAN", "The saved plan no longer matches this checkout and its reviewed inputs. Generate a new plan.") }
 pub fn busy() -> Fault { problem(5, "BUSY", "Another operation owns this repository. Inspect git status and afterborn status.") }
 
+pub const PENDING_UPDATE: str = "An earlier Afterborn update is not finished."
+pub const LINKED_UPDATE: str = "An Afterborn update is not finished in another worktree of this repository."
+
 pub fn no_foreign_operation(ws: Workspace) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
     for name in ["MERGE_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "index.lock"] {
         if optional_stat("${ws.admin}/$name")?.is_some() { fail busy() }
@@ -21,11 +24,12 @@ pub fn no_foreign_operation(ws: Workspace) needs { std.sys.Fs } fails { Fault, s
 }
 
 pub fn preflight(p: Project, ws: Workspace) needs { std.sys.Host } fails { Fault, std.sys.IoError } {
-    if optional_stat(ws.journal())?.is_some() || optional_stat("${ws.common}/afterborn.pending.json")?.is_some() { fail busy() }
+    if optional_stat(ws.journal())?.is_some() { fail problem(5, "BUSY", PENDING_UPDATE) }
+    if optional_stat("${ws.common}/afterborn.pending.json")?.is_some() { fail problem(5, "BUSY", LINKED_UPDATE) }
     let linked = "${ws.common}/worktrees"
     if optional_stat(linked)?.is_some() {
         for entry in std.sys.Fs.list(linked)? {
-            if optional_stat("$linked/${entry.name}/afterborn.pending.json")?.is_some() { fail busy() }
+            if optional_stat("$linked/${entry.name}/afterborn.pending.json")?.is_some() { fail problem(5, "BUSY", LINKED_UPDATE) }
         }
     }
     check_workspace(p, ws)?

@@ -24,17 +24,17 @@
 }
 :root {
   color-scheme: dark;
-  --night: #0d0a0d;
-  --surface: #191318;
-  --lifted: #231a20;
-  --ink: #f6ebdc;
-  --text: #d0c2b8;
-  --muted: #b8a8a2;
-  --faint: #886e68;
-  --edge: #402f31;
-  --rose: #ff968e;
-  --ruby: #ea5c52;
-  --amber: #e7ae83;
+  --night: #0a0909;
+  --surface: #1b1515;
+  --lifted: #2a1d1c;
+  --ink: #f8efdf;
+  --text: #d6c9bd;
+  --muted: #b9aaa0;
+  --faint: #927670;
+  --edge: #463330;
+  --rose: #ff9489;
+  --ruby: #ff534a;
+  --amber: #efbb91;
   --sage: #b5cc99;
   --body: "Source Sans 3", "Segoe UI", sans-serif;
   --display: Newsreader, "Iowan Old Style", Georgia, serif;
@@ -42,6 +42,8 @@
   --code-size: 0.9rem;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --gutter: clamp(1.25rem, 5.8vw, 6rem);
+  caret-color: var(--rose);
+  scrollbar-color: var(--faint) var(--night);
 }
 ::selection {
   color: var(--night);
@@ -61,7 +63,7 @@
 .brand {
   width: fit-content;
   gap: 0.48rem;
-  font: 540 1.95rem/1 var(--display);
+  font: 650 2.05rem/1 var(--display);
   letter-spacing: -0.04em;
   white-space: nowrap;
 }

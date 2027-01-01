@@ -10,6 +10,8 @@ pub struct McpHost {
     evidence: str = "",
     plan_file: str = "",
     conflicts: bool = false,
+    apply: bool = false,
+    reviewed: Vec<Plan> = [],
 }
 
 pub fn approval_required() -> Fault {
@@ -18,6 +20,29 @@ pub fn approval_required() -> Fault {
 
 pub fn outside_scope() -> Fault {
     problem(5, "MCP_SCOPE", "This request exceeds the workspace or source locations selected by the host.")
+}
+
+pub const UNREVIEWED_PLAN: str = "This session has no unused plan with this ID."
+
+pub fn McpHost.remember(mut host: McpHost, q: Request, response: Reply) {
+    if !host.apply || response.state == "error" { return }
+    if q.command == "plan" {
+        let .Ok(plan) = try std.json.decode<Plan>(response.data) else { return }
+        host.forget(plan.plan_id)
+        if host.reviewed.len() >= 16 { let _ = host.reviewed.try_remove(0) }
+        host.reviewed.push(move plan)
+    } else if q.command == "update" { host.forget(q.value("--review")) }
+}
+
+priv fn McpHost.forget(mut host: McpHost, id: str) {
+    for i in 0..host.reviewed.len() {
+        if host.reviewed[i].plan_id == id { let _ = host.reviewed.try_remove(i); return }
+    }
+}
+
+pub fn McpHost.plan(host: McpHost, id: str) -> Option<Plan> {
+    for plan in host.reviewed { if plan.plan_id == id { return .Some(plan.clone()) } }
+    .None
 }
 
 pub fn recovery_scope(p: Project, ws: Workspace, op: Pending, continuing: bool) -> str
@@ -34,7 +59,7 @@ pub fn mcp_host(q: Request) -> McpHost needs { std.sys.Host } fails { Fault, std
     let stat = std.sys.Fs.lstat(root)?
     if stat.kind != .Dir || root == "/" { fail outside_scope() }
     let host = McpHost { root: root.clone(), location: identity(stat), online: q.has("--allow-remote"),
-        conflicts: q.has("--allow-conflicts") }
+        conflicts: q.has("--allow-conflicts"), apply: q.has("--allow-apply") }
     for name in q.all("--allow-source") {
         let dir = std.sys.Fs.resolve(name) catch { _ => fail outside_scope() }
         if dir == "/" || std.sys.Fs.lstat(dir)?.kind != .Dir { fail outside_scope() }
@@ -42,14 +67,19 @@ pub fn mcp_host(q: Request) -> McpHost needs { std.sys.Host } fails { Fault, std
     }
     for flag in ["--approve-plan", "--approve-continue", "--approve-abort"] {
         if !q.has(flag) { continue }
-        if !host.grant.is_empty() { fail usage("Grant one reviewed MCP operation per session.") }
+        if !host.grant.is_empty() || host.apply { fail usage("Use only one of --allow-apply, --approve-plan, --approve-continue and --approve-abort in a session.") }
         host.grant = if flag == "--approve-plan" { "apply_plan" }
             else if flag == "--approve-continue" { "continue_update" } else { "abort_update" }
         host.approved = q.value(flag)
     }
     if host.conflicts && host.grant != "apply_plan" { fail usage("Use --allow-conflicts only with --approve-plan FILE.") }
     if host.grant.is_empty() && !host.online { return host }
-    let p = open_project(true, root)?
+    let p = open_project(true, root) catch {
+        err => {
+            if host.grant.is_empty() { return host }
+            fail err
+        },
+    }
     let ws = workspace(p)?
     if host.online {
         for pin in p.lock.sources {
@@ -89,20 +119,44 @@ pub fn McpHost.execute(host: McpHost, q: Request) -> Reply needs { std.sys.Host 
     }
     p.access = .Some(host.access.clone())
     if q.command == "check" { return describe(p, q)? }
-    if q.command == "outdated" { return freshness(p, q)? }
+    if q.command == "outdated" {
+        let answer = freshness(p, q)?
+        answer.warnings = unchecked_remotes(p, q)?
+        return answer
+    }
     let reviewing = q.command == "plan" || q.command == "diff" || q.command == "propose"
     if reviewing {
         if q.has("--yes") || q.has("--save") || q.has("--plan") { fail approval_required() }
-    } else if q.command != "update" || host.grant != "apply_plan" || q.value("--plan") != host.plan_file {
+    } else if q.command != "update" || !host.apply && (host.grant != "apply_plan" || q.value("--plan") != host.plan_file) {
         fail approval_required()
+    }
+    let fixed: Option<Plan> = .None
+    if host.apply && !reviewing {
+        fixed = host.plan(q.value("--review"))
+        if fixed.is_none() { fail problem(5, "MCP_APPROVAL", UNREVIEWED_PLAN) }
     }
     let ws = workspace(p)?
     let scratch = std.r#test.TempDir.with_prefix("afterborn-mcp-")?
     defer scratch.close()?
     let store = scratch.path()
-    let preview = propose(store, q, p, ws)?
-    if !reviewing && (preview.plan.plan_id != host.approved || (!preview.plan.conflicts.is_empty() && !host.conflicts)) {
+    let preview = propose(store, q, p, ws, fixed)?
+    if host.apply && !reviewing && !preview.plan.conflicts.is_empty() {
+        fail problem(4, "CONFLICTS_PREDICTED", "This update conflicts with your edits in ${std.text.join([shown(path) for path in preview.plan.conflicts], ", ")}.")
+    }
+    if !host.apply && !reviewing && (preview.plan.plan_id != host.approved || (!preview.plan.conflicts.is_empty() && !host.conflicts)) {
         fail approval_required()
     }
-    proposal_reply(q, p, ws, store, preview)?
+    let answer = proposal_reply(q, p, ws, store, preview)?
+    if reviewing { for note in unchecked_remotes(p, q)? { answer.warnings.push(note.clone()) } }
+    answer
+}
+
+priv fn unchecked_remotes(p: Project, q: Request) -> Vec<Warning> fails { Fault } {
+    if !q.has("--offline") { return [] }
+    let selected = q.all("--source")
+    for pin in p.lock.sources {
+        if !selected.is_empty() && !selected.contains(pin.source.id) || transport(pin.source.repo)?.is_empty() { continue }
+        return [Warning { code: "REMOTE_NOT_CHECKED", message: "Afterborn read the last downloaded copy and did not ask the Git server for new versions. To look for new versions, start the MCP server with --allow-remote." }]
+    }
+    []
 }

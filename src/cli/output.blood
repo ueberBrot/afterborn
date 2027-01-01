@@ -10,8 +10,11 @@ pub fn Reply.next_actions(reply: Reply, command: str) -> Vec<Suggestion> {
     if !reply.preview_guide.is_empty() && state == "ok" {
         return [Suggestion { argv: ["afterborn", "guide", reply.preview_guide.clone(), "--json"], reason: "Review the next steps before applying this preview." }]
     }
-    if code == "USAGE" && command != "unknown" || stale_preview(code, command) || code == "UNSAFE_PATH" && reply.text == CURRENT_DESTINATION {
+    if code == "USAGE" && command != "unknown" || code == "CONFIRMATION_REQUIRED" && command != "update" && command != "upgrade" && command != "uninstall" || code == "DESTINATION_EXISTS" || stale_preview(code, command) || code == "UNSAFE_PATH" && reply.text == CURRENT_DESTINATION {
         return [Suggestion { argv: ["afterborn", "help", command.clone(), "--json"], reason: "See the accepted operands, examples and flags for this command." }]
+    }
+    if (command == "upgrade" || command == "uninstall") && state == "error" {
+        return [Suggestion { argv: ["afterborn", "guide", "install", "--json"], reason: "Check how to manage this installation and recover a missing CLI." }]
     }
     if code.starts_with("PROPOSAL_") || code == "STALE_PLAN" && command == "propose" {
         return [Suggestion { argv: ["afterborn", "guide", "proposals", "--json"], reason: "Review branch identity, blocked changes and the local approval workflow." }]
@@ -41,10 +44,10 @@ pub fn Reply.next_actions(reply: Reply, command: str) -> Vec<Suggestion> {
             Suggestion { argv: ["afterborn", "guide", "recovery", "--json"], reason: "Review manual recovery before changing files." },
         ]
     }
-    if state == "would_conflict" || code == "STALE_PLAN" || code == "CONFIRMATION_REQUIRED" {
+    if state == "would_conflict" || code == "CONFLICTS_PREDICTED" || code == "STALE_PLAN" || code == "CONFIRMATION_REQUIRED" {
         return [Suggestion { argv: ["afterborn", "guide", "update", "--json"], reason: "Review the proposal and request a decision." }]
     }
-    if code == "REMOTE_UNAVAILABLE" || code == "INVALID_REMOTE" || code == "OFFLINE_MISS" {
+    if code == "SOURCE_UNAVAILABLE" || code == "UNKNOWN_REF" || code == "REMOTE_UNAVAILABLE" || code == "INVALID_REMOTE" || code == "OFFLINE_MISS" {
         return [Suggestion { argv: ["afterborn", "guide", "sources", "--json"], reason: "Check transport and authentication." }]
     }
     if code == "DIRTY" || code == "UNTRACKED_COLLISION" {
@@ -74,6 +77,9 @@ pub fn Reply.next_actions(reply: Reply, command: str) -> Vec<Suggestion> {
     }
     if code == "UNKNOWN_TOPIC" {
         return [Suggestion { argv: ["afterborn", "guide", "list", "--json"], reason: "List available topics." }]
+    }
+    if state == "error" && command != "unknown" {
+        return [Suggestion { argv: ["afterborn", "help", command.clone(), "--json"], reason: "See the options and the guide for this command." }]
     }
     if state == "error" {
         return [Suggestion { argv: ["afterborn", "--help-all", "--json"], reason: "Discover supported commands and flags." }]
@@ -108,7 +114,7 @@ pub fn terminal_text(reply: Reply, enabled: bool) -> str {
             else if line.starts_with("-") { "31" }
             else if line.starts_with("  merged") || line.starts_with("  Fix ") { "36" }
             else if line == "Projects" || line == "Updates" || line == "Sources" || line == "Tools" ||
-                line == "Options" || line == "Examples" || line == "Global options" { "1;35" }
+                line == "Options" || line == "Common options" || line == "Other options" || line == "Examples" || line == "Global options" { "1;35" }
             else if line.starts_with("  --") { "36" }
             else if first || line.starts_with("  afterborn ") || line.starts_with("Usage    ") { "1;36" }
             else { "" }
