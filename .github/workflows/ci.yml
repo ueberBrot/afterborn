@@ -172,9 +172,11 @@ jobs:
           - id: macos-arm64
             runner: macos-15
             shard: 2/4
+            workers: 4
           - id: macos-arm64
             runner: macos-15
             shard: 3/4
+            workers: 4
           - id: macos-arm64
             runner: macos-15
             shard: 4/4
@@ -183,6 +185,7 @@ jobs:
     env:
       AFTERBORN_TESTED_PROGRAM: ${{ github.workspace }}/afterborn
       ARCHIVE_SHA256: ${{ needs.build-macos.outputs[matrix.id] }}
+      VITEST_MAX_WORKERS: ${{ matrix.workers }}
     steps: *test-steps
 
   package:
