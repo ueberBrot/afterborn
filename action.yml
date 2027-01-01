@@ -1,0 +1,43 @@
+name: Afterborn template updates
+description: Opens a pull request when a template of your project has a new version. Your own changes stay.
+branding:
+  icon: git-pull-request
+  color: purple
+inputs:
+  token:
+    description: The token for the branch and the pull request. It needs the permissions `contents` and `pull-requests`, both with `write`. Use your own token if a template is private, if it contains workflow files or if the pull request must start other workflows.
+    default: ${{ github.token }}
+  sources:
+    description: The IDs of the templates to update, with spaces between them. Empty means all of them.
+    default: ""
+outputs:
+  outcome:
+    description: "`proposed`, `current`, `edited`, `closed`, `conflict` or `failed`."
+    value: ${{ steps.update.outputs.outcome }}
+  pull-request:
+    description: The URL of the open pull request, or empty.
+    value: ${{ steps.update.outputs.pull-request }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: rm -rf "$GITHUB_WORKSPACE/.afterborn-checkout"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        token: ${{ inputs.token }}
+        path: .afterborn-checkout
+        persist-credentials: false
+    - shell: bash
+      run: |
+        version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' "$GITHUB_ACTION_PATH/package.blood")
+        sh "$GITHUB_ACTION_PATH/install.sh" --version "$version" --bin-dir "$RUNNER_TEMP/afterborn-bin" >/dev/null
+    - id: update
+      shell: bash
+      working-directory: .afterborn-checkout
+      env:
+        AFTERBORN_TOKEN: ${{ inputs.token }}
+        AFTERBORN_SOURCES: ${{ inputs.sources }}
+      run: PATH="$RUNNER_TEMP/afterborn-bin:$PATH" bash "$GITHUB_ACTION_PATH/ci/update.sh"
+    - if: always()
+      shell: bash
+      run: rm -rf "$GITHUB_WORKSPACE/.afterborn-checkout" "$RUNNER_TEMP/afterborn-bin"

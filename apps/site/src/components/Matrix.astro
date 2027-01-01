@@ -1,0 +1,394 @@
+---
+import { docs } from "../links.ts";
+
+interface Row {
+  feature: string;
+  detail?: string;
+  link?: string;
+  cells: [string, string, string, string];
+}
+
+const tools = [
+  { name: "Afterborn" },
+  { name: "Copier", href: "https://copier.readthedocs.io/en/stable/" },
+  {
+    name: "Cookiecutter",
+    href: "https://cookiecutter.readthedocs.io/en/stable/",
+  },
+  { name: "Cruft", href: "https://cruft.github.io/cruft/" },
+];
+
+const groups: { title: string; rows: Row[] }[] = [
+  {
+    title: "Only in Afterborn",
+    rows: [
+      {
+        feature: "Updates from any Git repository",
+        detail: "The repository needs no template files.",
+        link: docs("sources"),
+        cells: ["yes", "Copies only", "no", "no"],
+      },
+      {
+        feature: "Merged preview",
+        detail: "See the result and the conflicts before a file changes.",
+        link: docs("updates"),
+        cells: ["yes", "no", "no", "Patch only"],
+      },
+      {
+        feature: "Saved updates",
+        detail: "Apply exactly the update that you reviewed.",
+        link: `${docs("updates")}#save-the-update-you-reviewed`,
+        cells: ["yes", "no", "no", "no"],
+      },
+      {
+        feature: "One command to cancel a conflict",
+        link: docs("conflicts"),
+        cells: ["yes", "no", "no", "no"],
+      },
+      {
+        feature: "Merges by key in JSON, TOML and YAML",
+        detail: "Share one file between your project and a template.",
+        link: docs("ownership"),
+        cells: ["yes", "no", "no", "no"],
+      },
+      {
+        feature: "MCP server for coding agents",
+        link: docs("agents"),
+        cells: ["yes", "no", "no", "no"],
+      },
+      {
+        feature: "JSON output for every command",
+        link: docs("formats"),
+        cells: ["yes", "Update check", "no", "no"],
+      },
+      {
+        feature: "Template search",
+        detail: "Search GitHub, GitLab and five other hosts.",
+        link: docs("discovery"),
+        cells: ["yes", "no", "no", "no"],
+      },
+      {
+        feature: "No Python",
+        detail: "Install one program.",
+        link: docs("install"),
+        cells: ["yes", "no", "no", "no"],
+      },
+    ],
+  },
+  {
+    title: "Shared features",
+    rows: [
+      {
+        feature: "Updates that keep your edits",
+        link: docs("updates"),
+        cells: ["yes", "yes", "no", "yes"],
+      },
+      {
+        feature: "Conflicts in your Git tools",
+        link: docs("conflicts"),
+        cells: ["yes", "yes", "no", "yes"],
+      },
+      {
+        feature: "Update check for CI",
+        link: docs("ci"),
+        cells: ["yes", "yes", "no", "yes"],
+      },
+      {
+        feature: "Updates as pull requests",
+        detail: "A ready-made job for GitHub and GitLab.",
+        link: docs("ci"),
+        cells: ["yes", "With Renovate", "no", "Example job"],
+      },
+      {
+        feature: "Several templates in one project",
+        link: docs("layers"),
+        cells: ["yes", "yes", "no", "no"],
+      },
+      {
+        feature: "Template scripts stay off until you allow them",
+        link: docs("tasks"),
+        cells: ["yes", "yes", "no", "no"],
+      },
+      {
+        feature: "Migrations between template versions",
+        link: docs("migrations"),
+        cells: ["yes", "yes", "no", "no"],
+      },
+      {
+        feature: "Connects a project you already have",
+        link: docs("adopt"),
+        cells: ["yes", "Copy over it", "no", "yes"],
+      },
+    ],
+  },
+  {
+    title: "Not in Afterborn",
+    rows: [
+      {
+        feature: "Native Windows support",
+        cells: ["no", "yes", "yes", "yes"],
+      },
+      {
+        feature: "Custom Jinja extensions",
+        cells: ["no", "yes", "yes", "yes"],
+      },
+    ],
+  },
+];
+
+const labels = new Map([
+  ["yes", "Yes"],
+  ["no", "No"],
+]);
+---
+
+<section class="wrap matrix" id="features" aria-labelledby="features-title">
+  <h2 id="features-title">Compare the features</h2>
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">
+          <span class="visually-hidden">Feature</span>
+        </th>
+        {tools.map(({ name, href }) => (
+          <th scope="col">{href ? <a href={href}>{name}</a> : name}</th>
+        ))}
+      </tr>
+    </thead>
+    {groups.map(({ title, rows }) => (
+      <tbody>
+        <tr class="group">
+          <th scope="colgroup" colspan="5">
+            {title}
+          </th>
+        </tr>
+        {rows.map(({ feature, detail, link, cells }) => (
+          <tr>
+            <th scope="row">
+              {link ? <a href={link}>{feature}</a> : feature}
+              {detail && <small>{detail}</small>}
+            </th>
+            {cells.map((cell) => (
+              <td>
+                <span class:list={["mark", labels.has(cell) ? cell : "partly"]}>
+                  <svg
+                    viewBox="0 0 20 20"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.4"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    {cell === "yes" ? (
+                      <path pathLength="1" d="m3.5 10.5 4.3 4.3 8.7-9.6" />
+                    ) : cell === "no" ? (
+                      <path pathLength="1" d="M6 10h8" />
+                    ) : (
+                      <path
+                        pathLength="1"
+                        d="M3.5 11.5q3.2-4 6.5-1.5t6.5-1.5"
+                      />
+                    )}
+                  </svg>
+                  <span class="visually-hidden">
+                    {labels.get(cell) ?? "Partly:"}
+                  </span>
+                  {!labels.has(cell) && <small>{cell}</small>}
+                </span>
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    ))}
+  </table>
+  <p class="checked">
+    We tested Copier 9.19.3, Cookiecutter 2.7.1 and Cruft 2.17.0 and read their
+    documentation in December 2026.
+  </p>
+</section>
+
+<style>
+  .matrix {
+    padding-block: clamp(3rem, 5.7vw, 6rem);
+    border-top: 1px solid var(--edge);
+    scroll-margin-top: -1rem;
+  }
+  table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    margin-top: clamp(1.4rem, 3vw, 2.6rem);
+    table-layout: fixed;
+  }
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 1rem 0.4rem;
+    background: var(--night);
+    border-bottom: 1px solid var(--edge);
+    font: 560 1.08rem/1.3 var(--body);
+    color: var(--text);
+  }
+  thead th a {
+    color: inherit;
+    text-decoration-color: var(--faint);
+  }
+  thead th:first-child {
+    width: 40%;
+  }
+  :is(thead th, td):nth-child(2) {
+    background: #251110;
+  }
+  thead th:nth-child(2) {
+    border-radius: 0.6rem 0.6rem 0 0;
+    border-bottom-color: var(--ruby);
+    font: 560 1.6rem/1 var(--display);
+    letter-spacing: -0.03em;
+    color: var(--ink);
+  }
+  tbody th {
+    text-align: left;
+    font-weight: 560;
+    color: var(--ink);
+    padding: 0.95rem 1.5rem 0.95rem 0;
+    line-height: 1.35;
+    border-bottom: 1px solid var(--edge);
+  }
+  tbody th a {
+    color: inherit;
+    text-decoration-color: var(--edge);
+  }
+  th small {
+    display: block;
+    margin-top: 0.2rem;
+    font-weight: 400;
+    font-size: 0.98rem;
+    color: var(--muted);
+  }
+  td {
+    text-align: center;
+    border-bottom: 1px solid var(--edge);
+    padding: 0.7rem 0.4rem;
+    transition: background-color var(--fade) ease;
+  }
+  .group th {
+    font: 500 clamp(1.5rem, 1.3rem + 0.8vw, 2rem)/1.1 var(--display);
+    letter-spacing: -0.02em;
+    padding-top: 2.6rem;
+    border-bottom-color: var(--faint);
+  }
+  tbody:first-of-type .group th {
+    color: var(--ruby);
+  }
+  .mark {
+    display: inline-grid;
+    justify-items: center;
+    gap: 0.15rem;
+  }
+  .mark svg {
+    width: 1.55rem;
+    height: 1.55rem;
+  }
+  .mark small {
+    font-size: 0.9rem;
+    line-height: 1.2;
+    color: var(--muted);
+  }
+  .yes {
+    color: var(--sage);
+  }
+  td:nth-child(2) .yes svg {
+    width: 1.9rem;
+    height: 1.9rem;
+    color: var(--rose);
+  }
+  .no {
+    color: var(--faint);
+  }
+  .partly {
+    color: var(--amber);
+  }
+  .checked {
+    margin-top: 1.6rem;
+    font-size: 1rem;
+    color: var(--muted);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    tbody tr:not(.group):hover td {
+      background: var(--surface);
+    }
+    tbody tr:not(.group):hover td:nth-child(2) {
+      background: #381715;
+    }
+    thead th a:hover,
+    tbody th a:hover {
+      color: var(--rose);
+    }
+  }
+  @media (width < 50rem) {
+    table,
+    thead,
+    tbody {
+      display: block;
+    }
+    tr {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr 1.25fr 0.9fr;
+    }
+    thead {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+    }
+    thead th {
+      position: static;
+      padding: 0.7rem 0.1rem;
+      font-size: clamp(0.8rem, 3.6vw, 1rem);
+    }
+    thead th:first-child {
+      display: none;
+    }
+    thead th:nth-child(2) {
+      font-size: clamp(1.05rem, 5vw, 1.5rem);
+    }
+    tbody th {
+      grid-column: 1/-1;
+      border: 0;
+      padding: 1rem 0 0.5rem;
+    }
+    .group th {
+      padding-top: 2rem;
+      border-bottom: 1px solid var(--faint);
+    }
+    td {
+      display: grid;
+      align-content: center;
+      padding: 0.45rem 0.1rem 0.6rem;
+    }
+    .mark small {
+      font-size: 0.82rem;
+    }
+  }
+  @supports (animation-timeline: view()) and (animation-range: entry) {
+    @media (prefers-reduced-motion: no-preference) {
+      .yes path {
+        stroke-dasharray: 1;
+        animation: tick linear both;
+        animation-timeline: view();
+        animation-range: entry 100% cover 14%;
+      }
+      td:nth-child(2) .yes path {
+        animation-range: entry 60% cover 10%;
+      }
+      @keyframes tick {
+        from {
+          stroke-dashoffset: 1.05;
+          opacity: 0;
+        }
+      }
+    }
+  }
+</style>

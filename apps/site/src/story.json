@@ -44,5 +44,14 @@
     "paths": [".gitlab-ci.yml", "afterborn.lock"],
     "selectedSources": ["ci"],
     "conflicts": []
+  },
+  "diffs": {
+    "project": ["-version=3", "+version=4"],
+    "template": [
+      "-name=orders-api",
+      "+name=custom-orders",
+      "-version=3",
+      "+version=4"
+    ]
   }
 }

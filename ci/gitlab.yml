@@ -1,0 +1,23 @@
+# Opens a merge request when a template of your project has a new version.
+# It needs the CI/CD variable AFTERBORN_TOKEN, a token with the scope write_repository.
+afterborn-update:
+  stage: test
+  image: buildpack-deps:trixie-scm
+  timeout: 15m
+  resource_group: afterborn-update
+  variables:
+    AFTERBORN_VERSION: "0.0.0"
+    AFTERBORN_SOURCES: ""
+    GIT_STRATEGY: clone
+    GIT_DEPTH: "1"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: true
+  script:
+    - tools=$(mktemp -d)
+    - curl -fsSL -o "$tools/install.sh" "https://github.com/ueberBrot/afterborn/releases/download/v$AFTERBORN_VERSION/install.sh"
+    - curl -fsSL -o "$tools/update.sh" "https://raw.githubusercontent.com/ueberBrot/afterborn/v$AFTERBORN_VERSION/ci/update.sh"
+    - sh "$tools/install.sh" --version "$AFTERBORN_VERSION" --bin-dir "$tools"
+    - PATH="$tools:$PATH" bash "$tools/update.sh"

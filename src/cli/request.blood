@@ -15,17 +15,19 @@ pub fn Request.value(q: Request, flag: str) -> str { q.all(flag).get_cloned(0) ?
 pub fn Request.word(q: Request, index: u64) -> str { q.words.get_cloned(index) ?? "" }
 pub fn Request.json(q: Request) -> bool { q.has("--json") || q.has("--agent") }
 pub fn Request.batch(q: Request) -> bool { q.json() || q.has("--non-interactive") }
-pub fn Request.offline(q: Request) -> bool { q.has("--offline") || q.has("--frozen") }
+pub fn Request.offline(q: Request) -> bool { q.has("--offline") || q.has("--frozen") || q.has("--from") }
 
 pub fn usage(message: str) -> Fault { problem(2, "USAGE", message) }
 
 pub fn options(name: str) -> str {
     match name {
         "help" => "--all",
+        "upgrade" => "--check --dry-run --yes --version --from",
+        "uninstall" => "--dry-run --yes",
         "registry" => "--registry --offline",
         "search" => "--registry --offline --provider --host --project --workspace --limit --ca-file --token-stdin",
         "cache" => "--dry-run --yes",
-        "mcp" => "--root --allow-source --allow-remote --approve-plan --allow-conflicts --approve-continue --approve-abort",
+        "mcp" => "--root --allow-source --allow-remote --allow-apply --approve-plan --allow-conflicts --approve-continue --approve-abort",
         "init" => "--registry --review --show --keep-local --take-upstream --owners --as --subdir --dest --ref --version-range --renderer --recipe --data --data-file --defaults --ask --dry-run --yes --offline",
         "add" => "--registry --review --keep-local --take-upstream --owners --as --depends-on --bind --adopt-existing --subdir --dest --ref --version-range --renderer --recipe --data --data-file --defaults --ask --dry-run --yes --offline",
         "remove" => "--prune --dry-run --yes --offline",
@@ -51,7 +53,8 @@ pub fn option_value(flag: str) -> str {
         "--limit" => "COUNT",
         "--approve" | "--review" => "ID",
         "--approve-continue" | "--approve-abort" => "OPERATION",
-        "--root" | "--allow-source" => "DIR",
+        "--root" | "--allow-source" | "--from" => "DIR",
+        "--version" => "X.Y.Z",
         "--output" | "--metadata" | "--owners" | "--approve-plan" | "--save" | "--plan" | "--data-file" | "--recipe" => "FILE",
         "--data" => "KEY=VALUE",
         "--source" | "--as" | "--depends-on" => "ID",
@@ -84,6 +87,14 @@ pub fn validate_request(q: Request) fails { Fault } {
     if q.has("--color") && (q.has("--no-color") || !"auto always never".split(" ").contains(q.value("--color"))) {
         fail usage("Set --color to auto, always or never, or use --no-color.")
     }
+    if q.command == "upgrade" || q.command == "uninstall" {
+        if q.has("--dry-run") && q.has("--yes") || q.has("--check") && (q.has("--yes") || q.has("--dry-run") || q.has("--from") || q.has("--version")) {
+            fail usage("Use --dry-run to preview or --yes to proceed. Use upgrade --check on its own to check for a new release.")
+        }
+        if q.has("--version") && !release_number(q.value("--version")) {
+            fail usage("Use upgrade --version X.Y.Z with a stable release number.")
+        }
+    }
     if q.has("--show") && !q.has("--dry-run") { fail usage("Use --show PATH with init --dry-run to inspect one generated text file.") }
     if q.command == "task" && q.all("--source").len() > 1 { fail usage("Select one source ID for this task.") }
     if q.has("--ref") && q.has("--version-range") { fail usage("Choose a ref or a version range.") }
@@ -93,8 +104,8 @@ pub fn validate_request(q: Request) fails { Fault } {
     if (q.command == "update" || q.command == "propose") && q.has("--review") && !q.has("--plan") && !q.has("--continue") {
         fail usage("Specify --plan FILE together with the plan ID in --review.")
     }
-    if q.command == "propose" && (q.has("--yes") && (!q.has("--plan") || q.has("--dry-run")) || q.has("--save") && q.has("--plan")) {
-        fail usage("Preview with propose --save FILE. Create a local branch only with propose --plan FILE --yes.")
+    if q.command == "propose" && (q.has("--yes") && q.has("--dry-run") || q.has("--save") && (q.has("--plan") || q.has("--yes"))) {
+        fail usage("Preview with propose. Create the local branch with propose --yes, or with propose --plan FILE --yes after propose --save FILE.")
     }
     if q.has("--plan") && (q.has("--source") || q.has("--all")) { fail usage("A saved plan fixes its source selection.") }
     if q.has("--abort") || q.has("--continue") || q.has("--plan") {
@@ -130,7 +141,7 @@ pub fn validate_request(q: Request) fails { Fault } {
         "explain" | "remove" => n == 1,
         "guide" => if q.word(0) == "search" { n == 2 } else { n <= 1 },
         "help" => n <= 1,
-        "mcp" | "version" | "doctor" | "list" | "check" | "plan" | "propose" | "update" | "status" | "diff" | "outdated" => n == 0,
+        "mcp" | "version" | "upgrade" | "uninstall" | "doctor" | "list" | "check" | "plan" | "propose" | "update" | "status" | "diff" | "outdated" => n == 0,
         _ => fail usage("Unknown command. Run afterborn --help."),
     }
     if !valid { fail usage("Unexpected or missing operand. Check the example for this command.") }
@@ -190,12 +201,16 @@ pub fn parse_request(args: Vec<str>, mut q: Request) fails { Fault } {
     validate_request(q)?
 }
 
+pub fn Request.interactive(q: Request) -> bool needs { std.sys.Stdio } { !q.batch() && std.sys.Stdio.is_tty(0) }
+
 pub fn confirm(q: Request, text: str) needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
     if q.has("--yes") { return }
-    if q.batch() || !std.sys.Stdio.is_tty(0) {
-        fail problem(5, "CONFIRMATION_REQUIRED", "Review with --dry-run, then pass --yes to apply.")
-    }
-    std.sys.Stdio.eprintln("$text\nApply these changes? [y/N]")
+    if !q.interactive() { fail problem(5, "CONFIRMATION_REQUIRED", "This command needs your confirmation.") }
+    ask(text, "Apply these changes?")?
+}
+
+pub fn ask(text: str, question: str) needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    std.sys.Stdio.eprintln("$text\n$question [y/N]")
     let buf = std.bytes.Bytes.new()
     let _ = std.sys.Stdio.read_in(mut buf)?
     let answer = std.text.ascii_lower_str((try buf.to_str()).ok() ?? "").trim()

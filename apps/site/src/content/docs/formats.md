@@ -1,62 +1,56 @@
 ---
-title: Project files and JSON replies
-description: Read the manifest, lock and CLI protocol, choose an answer source and check the environment settings.
+title: Files, JSON and environment
+description: Look up the project files, the JSON output and the environment variables.
 sidebar:
   label: Files, JSON and environment
 ---
-
-Afterborn records what to follow and what you accepted in two separate files. Commit both with the generated project. You can inspect them from your current commit.
-
-```sh
-git show HEAD:afterborn.toml
-git show HEAD:afterborn.lock
-afterborn list --agent
-```
 
 ## Project files
 
 | File | Contents |
 | --- | --- |
-| `afterborn.toml` | TOML format 1. Source IDs, locations, selectors, output paths and file ownership. |
-| `afterborn.lock` | JSON format 1, engine 1. Accepted revisions, answers, the pristine tree and file inventory. |
-| `recipes/*.toml` | Project-owned rules for transforming a source. |
-| `afterborn.template.toml` | A native template's questions, rules, tests, versions, migrations and tasks. |
+| `afterborn.toml` | Your templates, their versions and the [file owners](./ownership.md). You can edit it. |
+| `afterborn.lock` | The exact versions, answers and files that you accepted. Do not edit it. |
+| `recipes/*.toml` | Your [recipes](./templates.md#adapt-a-repository-with-a-recipe). |
+| `afterborn.template.toml` | The questions and rules of a [template](./templates.md). It is in the template, not in your project. |
 
-The [example manifest](../../../../../examples/afterborn.toml) includes two sources. The [example recipe](../../../../../examples/service.toml) selects files and changes a service name. The manifest names sources by ID, so `--source app` keeps the same meaning when a branch moves.
+Commit all of them. Examples: [afterborn.toml](../../../../../examples/afterborn.toml) and [service.toml](../../../../../examples/service.toml).
 
-Review manifest changes in Git. Never edit the lock to make a check pass. If you see `INVALID_LOCK`, restore the accepted version from trusted history and check the CLI version. A template [migration](./migrations.md) changes project content. It doesn't upgrade the lock format.
+## JSON output
 
-## Reply schema
+Add `--json` or `--agent` to any command. Afterborn then prints one JSON object and never asks a question.
 
-Use `--json` or `--agent` for one JSON reply. Read `schemaVersion` before the result. Version 1 includes these fields.
-
-| Field | How to use it |
+| Field | Meaning |
 | --- | --- |
-| `command` | Match the requested operation. |
-| `status` and `exitCode` | Distinguish success, a preview conflict, an open conflict and failure. Check the process exit code too. |
-| `offline` | Check whether the request used offline mode. |
-| `result` | Read the command's data. A failure has a null result. |
-| `diagnostics` | Branch on `code`. Show the message, `fix` and `projectState` when present. |
-| `nextActions` | Offer read-only follow-up commands. |
+| `schemaVersion` | The version of this format, now 1 |
+| `command` | The command that you ran |
+| `status` | `ok`, `error`, `would_conflict` or `pending_conflict` |
+| `exitCode` | The [exit code](./diagnostics.md) |
+| `offline` | If the command used only local copies |
+| `result` | The data. `null` after an error |
+| `diagnostics` | Errors and warnings with a `code`, a `message` and a `fix` |
+| `nextActions` | Useful next commands that change nothing |
 
-[Download the JSON Schema](../../../../../packages/afterborn/schemas/v1.json) for draft 2020-12. Its root describes all command replies. Use `#plan` or `#update` for one command and `#savedPlan` for a saved review.
+[Download the JSON Schema](../../../../../packages/afterborn/schemas/v1.json) to validate the output.
 
-Valid JSON doesn't authorize a change. When applying a plan the CLI checks the local review, project, branch and accepted state. Keep the original review ID. For errors, use the [exit code table](./diagnostics.md).
+## Answer order
 
-## Answer precedence
+If an answer has more than one value, the first in this list wins.
 
-Values from `--data` take priority over `--data-file`. Afterborn then checks project overrides, accepted answers and template defaults, in that order. Pass `--ask` to revisit answers in a terminal. Use `--data app.name=orders` to identify the source when a plan spans multiple templates.
+1. `--data`
+2. `--data-file`
+3. Values in `afterborn.toml`
+4. Your earlier answers
+5. Defaults from the template
 
-## Environment
+With several templates, write `--data app.name=orders` to name the template.
+
+## Environment variables
 
 | Variable | Effect |
 | --- | --- |
-| `AFTERBORN_CACHE_DIR` | Choose a private absolute cache directory outside projects. |
-| `XDG_CACHE_HOME` | Set the parent for the [default cache](./cache.md#choose-a-cache-location). |
-| `AFTERBORN_GIT_CONTEXT` | Separate cached copies for different accounts. Git still handles authentication. |
-| `AFTERBORN_REGISTRY` | Select a catalog. An explicit `--registry FILE` wins. |
-| `SSL_CERT_FILE` and `SSL_CERT_DIR` | Set OpenSSL trust locations for repository search. For a single search use `--ca-file FILE`. |
-| `NO_COLOR` | Disable terminal color. It takes priority over `--color always`. |
-| `TERM` | With automatic color, `dumb` requests plain output. |
-
-Use `afterborn guide list` for the installed guides and `afterborn --help-all --agent` for the option catalog. [Browse the commands](./commands.md).
+| `AFTERBORN_CACHE_DIR` | Folder for the [cache](./cache.md) |
+| `AFTERBORN_GIT_CONTEXT` | Name for a [separate account](./cache.md#separate-accounts) |
+| `AFTERBORN_REGISTRY` | Default [team list](./discovery.md#share-a-list-with-your-team) |
+| `SSL_CERT_FILE`, `SSL_CERT_DIR` | Certificates for `afterborn search` |
+| `NO_COLOR` | No color in the terminal |

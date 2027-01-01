@@ -1,0 +1,78 @@
+---
+title: Install Afterborn
+description: Install Afterborn with one command. Upgrade it or remove it later.
+sidebar:
+  label: Install
+---
+
+import { TabItem, Tabs } from "@astrojs/starlight/components";
+
+<Tabs>
+<TabItem label="macOS and Linux">
+
+```sh
+curl -fsSL https://github.com/ueberBrot/afterborn/releases/latest/download/install.sh | sh
+```
+
+The script downloads the program for your system, compares its SHA-256 checksum with the release, and puts it in `~/.local/bin`.
+
+</TabItem>
+<TabItem label="npm">
+
+```sh
+npm install -g @ueberbrot/afterborn
+```
+
+You need Node 22.14 or later. To use one version for the whole team, add it to a project with `npm install -D @ueberbrot/afterborn`. Then run it with `npx afterborn`.
+
+</TabItem>
+</Tabs>
+
+Then check that it works.
+
+```sh
+afterborn doctor
+```
+
+If your terminal cannot find `afterborn`, add the folder to your `PATH`.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+| System | You need                                       |
+| ------ | ---------------------------------------------- |
+| macOS  | macOS 15 or later on Apple silicon             |
+| Linux  | x86-64 with AVX2 or ARM64, glibc 2.34 or later |
+| Both   | Git                                            |
+
+## Upgrade or remove
+
+```sh
+afterborn upgrade
+afterborn uninstall
+```
+
+Both commands use the installer that you used, and ask before they change a file. Your projects stay as they are.
+
+## Choose a version or a folder
+
+Put the options after `sh -s --`.
+
+```sh
+curl -fsSL https://github.com/ueberBrot/afterborn/releases/latest/download/install.sh |
+  sh -s -- --version X.Y.Z --bin-dir /opt/tools/bin
+```
+
+To install without a network connection, download `install.sh`, `SHA256SUMS.txt` and the archive for your system from [GitHub Releases](https://github.com/ueberBrot/afterborn/releases). Then run `sh install.sh --from DIR` with the folder that has the files.
+
+## Build from source
+
+You need [Blood](https://blood-lang.org/) 0.0.28, Node 26.15.1, Bun 1.5.0, Clang 16 or later, Perl and Make. On Linux, you also need LLD and binutils. Run this in a clone of the repository.
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run vp run setup
+bun run vp run build
+./afterborn doctor
+```

@@ -1,3 +1,4 @@
+import { moves, resize } from "../motion.ts";
 import story from "../story.json";
 import { advance, begin, cancel, phases, validName } from "./history.ts";
 import type { Demo } from "./history.ts";
@@ -27,6 +28,8 @@ export const mountDemo = (root: HTMLElement) => {
   const abort = part(form, "[data-abort]");
   const name = part(root, "[data-name]");
   const removed = part(root, ".removed");
+  const file = part(root, ".file");
+  const branches = [...root.querySelectorAll<SVGGElement>("[data-release]")];
   let state: Demo = begin();
 
   const render = (next: Demo) => {
@@ -36,6 +39,19 @@ export const mountDemo = (root: HTMLElement) => {
     const changed = step === "clean" || step === "next";
     state = next;
     root.dataset.step = step;
+
+    const current = branches.findIndex(
+      (node) => node.dataset.release === release
+    );
+
+    for (const [index, branch] of branches.entries()) {
+      branch.toggleAttribute("data-applied", index <= current);
+      branch.toggleAttribute(
+        "data-conflict",
+        conflict && index === current + 1
+      );
+    }
+
     message.textContent = result;
     input.setCustomValidity("");
     input.value = state.name;
@@ -60,29 +76,38 @@ export const mountDemo = (root: HTMLElement) => {
   };
 
   const display = (next: Demo) => {
-    const fromKeyboard = document.activeElement?.matches(":focus-visible");
-    render(next);
+    const fromKeyboard =
+      document.activeElement?.matches(":focus-visible") === true;
 
-    if (
-      fromKeyboard === false &&
-      matchMedia("(prefers-reduced-motion: no-preference)").matches
-    ) {
+    resize(file, () => {
+      render(next);
+    });
+
+    if (!fromKeyboard && moves()) {
       const row =
         next.step === "clean" || next.step === "next"
           ? "[data-version-row]"
           : "[data-name-row]";
 
-      part(root, next.step === "conflict" ? ".stages" : row).animate(
-        [
-          { opacity: 0.45, translate: "0 3px" },
-          { opacity: 1, translate: "0 0" },
-        ],
-        { duration: 190, easing: "cubic-bezier(.23,1,.32,1)" }
-      );
+      const changed = part(root, next.step === "conflict" ? ".stages" : row);
+
+      for (const node of [changed, message]) {
+        node.animate(
+          [
+            { opacity: 0.2, translate: "0 4px" },
+            { opacity: 1, translate: "0 0" },
+          ],
+          { duration: 240, easing: "cubic-bezier(.23,1,.32,1)" }
+        );
+      }
     }
 
     if (state.step === "local") {
-      input.focus();
+      if (fromKeyboard || matchMedia("(pointer: fine)").matches) {
+        input.focus();
+      } else {
+        message.focus({ preventScroll: true });
+      }
     } else if (state.step === "conflict") {
       part(choices, "[data-local]").focus();
     } else {
@@ -125,11 +150,13 @@ export const mountDemo = (root: HTMLElement) => {
     display(advance(state, story.stages.template.name));
   });
   part(choices, "[data-edit]").addEventListener("click", () => {
-    submit.hidden = false;
-    submit.textContent = "Use this name";
-    label.hidden = false;
-    choices.hidden = true;
-    input.disabled = false;
+    resize(file, () => {
+      submit.hidden = false;
+      submit.textContent = "Use this name";
+      label.hidden = false;
+      choices.hidden = true;
+      input.disabled = false;
+    });
     input.value = story.resolved.name;
     part(label, "span").textContent = "Resolved name";
     input.focus();

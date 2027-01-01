@@ -10,8 +10,10 @@ import {
   archiveName,
   archives,
   digest,
+  installer,
   read,
   revision,
+  root,
   version,
 } from "./archive.ts";
 import {
@@ -72,13 +74,25 @@ type Assets = Map<string, Buffer>;
 const readAssets = async () => {
   const inputs = await checkBuilds(revision());
 
-  const expected = inputs
-    .map(({ meta }) => `${meta.sha256}  ${meta.archive}\n`)
-    .join("");
+  const script = read(path.join(archives, installer));
+  assert.deepEqual(
+    script,
+    read(path.join(root, installer)),
+    "The installer differs from this checkout."
+  );
+
+  const expected = [
+    ...inputs.map(({ meta }) => `${meta.sha256}  ${meta.archive}\n`),
+    `${digest(script)}  ${installer}\n`,
+  ].join("");
 
   const text = read(path.join(archives, checksums));
   assert.equal(text.toString(), expected, "The native checksum list is stale.");
-  const files: Assets = new Map([[checksums, text]]);
+
+  const files: Assets = new Map([
+    [checksums, text],
+    [installer, script],
+  ]);
 
   for (const { meta } of inputs) {
     const bytes = read(path.join(archives, meta.archive));
@@ -382,11 +396,9 @@ export const verifyPublic = async (
   const sums = await get(checksums);
 
   const rows = await Promise.all(
-    targets.map(async (target) => {
-      const name = archiveName(target);
-
-      return `${digest(await get(name))}  ${name}\n`;
-    })
+    [...targets.map(archiveName), installer].map(
+      async (name) => `${digest(await get(name))}  ${name}\n`
+    )
   );
 
   assert.equal(sums.toString(), rows.join(""), "Published checksums differ.");
@@ -399,6 +411,11 @@ export const verifyPublic = async (
     );
   } else {
     requireComplete(expected, downloads);
+    assert.deepEqual(
+      downloads.get(installer),
+      read(path.join(root, installer)),
+      "Published installer differs from this checkout."
+    );
   }
 
   return digest(sums);

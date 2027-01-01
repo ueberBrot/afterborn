@@ -17,6 +17,26 @@ pub fn check_policy(p: Project, ws: Workspace) needs { std.sys.Host } fails { Fa
     if custom.status != 1 { fail unsupported_policy() }
 }
 
+pub fn hook_warnings(p: Project, files: Vec<str>) -> Vec<Warning> needs { std.sys.Host } fails { Fault } {
+    let configured = run_git(p.root, ["config", "--type=path", "--show-scope", "--get-all", "core.hooksPath"])?
+    if configured.status != 0 { return [] }
+    let folder = ""
+    for row in configured.text()?.lines() {
+        let fields = std.text.splitn(row, "\t", 2)
+        if fields.len() == 2 && fields[0] != "command" { folder = fields[1].clone() }
+    }
+    if folder.is_empty() { return [] }
+    let dir = std.path.normalize(if folder.starts_with("/") { folder.clone() } else { "${p.root}/$folder" })
+    dir = std.sys.Fs.resolve(dir) ?? dir.clone()
+    if dir.ends_with("/_") { dir = dir[0..dir.len()-2].clone() }
+    for path in files {
+        if "${p.root}/$path".starts_with("$dir/") {
+            return [Warning { code: "HOOKS_CHANGED", message: "This update changes your Git hooks, for example ${shown(path)}. Git runs hooks on your computer. Read these files before you continue." }]
+        }
+    }
+    []
+}
+
 pub fn check_attributes(repo: str, tree: str, names: str) needs { std.sys.Host } fails { Fault } {
     if names.is_empty() { return }
     let args: Vec<str> = ["check-attr", "--stdin", "-z"]

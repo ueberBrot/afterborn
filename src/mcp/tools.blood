@@ -29,7 +29,9 @@ pub fn mcp_session(host: McpHost) -> mcp.Session fails { mcp.Error } {
         tool("diff", "Inspect project changes as a patch. Set upstream to compare pristine template versions.", "sources", false, host.online)?,
         tool("propose", "Preview a local review branch, owner counts and PR text. Never creates a branch or sends a request.", "sources", false, host.online)?,
     ]
-    if host.grant == "apply_plan" {
+    if host.apply {
+        tools.push(tool("apply_plan", "Commit a plan that the plan tool returned in this session. Show the plan to the user and get their approval first. Refuses conflicts and changes that need a closer review.", "planId", true, host.online)?)
+    } else if host.grant == "apply_plan" {
         tools.push(tool("apply_plan", "Apply only the exact external plan reviewed by the host.", "planId", true, host.online)?)
     } else if host.grant == "continue_update" {
         tools.push(tool("continue_update", "Commit only the staged resolution approved by the host.", "operationId", true, false)?)
@@ -96,6 +98,15 @@ pub fn mcp_request(host: McpHost, call: mcp.Tool.Call) -> Request fails { Fault 
         "apply_plan" | "continue_update" | "abort_update" => {
             let field = if call.name == "apply_plan" { "planId" } else { "operationId" }
             let id = required_string(values, field)?
+            if host.apply && call.name == "apply_plan" {
+                if host.plan(id).is_none() { fail problem(5, "MCP_APPROVAL", UNREVIEWED_PLAN) }
+                q.command = "update"
+                q.values.insert("--review", [move id])
+                q.flags.push("--yes")
+                q.flags.push(WITHOUT_HOOKS.clone())
+                if !host.online { q.flags.push("--offline") }
+                return q
+            }
             if call.name != host.grant || !git_oid(id) || id != host.approved { fail approval_required() }
             q.command = "update"
             if call.name == "apply_plan" {
@@ -109,12 +120,13 @@ pub fn mcp_request(host: McpHost, call: mcp.Tool.Call) -> Request fails { Fault 
     q
 }
 
-pub fn mcp_result(host: McpHost, q: Request) -> mcp.Tool.Result needs { std.sys.Host } {
+pub fn mcp_result(mut host: McpHost, q: Request) -> mcp.Tool.Result needs { std.sys.Host } {
     let response = host.execute(q) catch {
         std.sys.IoError { .. } => failure(problem(1, "IO_ERROR", "Could not read or update the selected workspace.")),
         err => failure(err),
     }
     response.offline = q.offline()
+    host.remember(q, response)
     let text = response.line(q.command)
     if text.len() > 8_388_608 {
         return mcp.Tool.Result.error("The result exceeds 8 MiB. Limit the selected sources or inspect the checkout with the CLI.")

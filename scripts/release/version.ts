@@ -64,6 +64,8 @@ update(
   /^(?<prefix>pub const VERSION: str = ")\d+\.\d+\.\d+"/gmu
 );
 
+update("ci/gitlab.yml", /(?<prefix>AFTERBORN_VERSION: ")\d+\.\d+\.\d+"/gu);
+
 for (const [file, data] of edits) {
   writeFileSync(path.join(directory, file), data);
 }

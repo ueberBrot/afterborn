@@ -1,6 +1,6 @@
 namespace afterborn
 
-pub fn source_missing() -> Fault { problem(6, "SOURCE_UNAVAILABLE", "Cannot read the selected repository. Check the path and Git access.") }
+pub fn source_missing() -> Fault { problem(6, "SOURCE_UNAVAILABLE", "Cannot find a template at the selected location.") }
 pub fn ref_missing() -> Fault { problem(6, "UNKNOWN_REF", "The requested branch, tag or commit is unavailable.") }
 
 pub fn new_source(request: Request, project: str) -> Source needs { std.sys.Host } fails { Fault, std.sys.IoError } {
@@ -9,7 +9,9 @@ pub fn new_source(request: Request, project: str) -> Source needs { std.sys.Host
     let location = path.clone()
     let kind = "git"
     if transport(path)?.is_empty() {
-        let dir = std.sys.Fs.resolve(path) catch { _ => fail source_missing() }
+        let missing = problem(6, "SOURCE_UNAVAILABLE", "There is no template at ${shown(path)}.")
+        let dir = std.sys.Fs.resolve(path) catch { _ => fail missing }
+        if optional_stat(dir)?.is_none() { fail missing }
         kind = if is_git_root(dir)? { "git" } else { "directory" }
         if kind == "git" {
             let .Some(canonical) = source_root(dir)? else { fail source_missing() }
@@ -43,6 +45,15 @@ pub fn new_source(request: Request, project: str) -> Source needs { std.sys.Host
     }
     s.validate()?
     s
+}
+
+pub fn has_uncommitted(dir: str, s: Source) -> bool needs { std.sys.Host } fails { Fault } {
+    if s.kind != "git" || !transport(s.repo)?.is_empty() { return false }
+    let filters = run_git(dir, ["config", "--show-scope", "--name-only", "--get-regexp", "^filter\\."])?
+    if filters.status > 1 { return false }
+    for row in filters.text()?.lines() { if row.starts_with("local") || row.starts_with("worktree") { return false } }
+    let state = run_git(dir, ["status", "--porcelain=v1", "-z", "--ignore-submodules=all", "--", s.subdir.clone()])?
+    state.status == 0 && !state.bytes.is_empty()
 }
 
 pub fn local_repo(root: str, s: Source) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
@@ -148,6 +159,33 @@ pub fn tag_version(pin: Pin) -> Option<semver.Version> {
     let name = pin.label[10..pin.label.len()].clone()
     let tag = if name.starts_with("v") { name[1..name.len()].clone() } else { name.clone() }
     (try semver.Version.parse(tag)).ok()
+}
+
+pub fn short_id(revision: str) -> str { if revision.len() > 10 { revision[0..10].clone() } else { revision.clone() } }
+
+priv fn tag_name(pin: Pin) -> str {
+    if pin.label.starts_with("refs/tags/") { pin.label[10..pin.label.len()].clone() } else { "" }
+}
+
+pub fn version_name(pin: Pin) -> str {
+    let name = tag_name(pin)
+    if !name.is_empty() { return "$name  ${short_id(pin.revision)}" }
+    if pin.label.starts_with("refs/heads/") { return "${pin.label[11..pin.label.len()]}  ${short_id(pin.revision)}" }
+    short_id(pin.revision)
+}
+
+pub fn version_change(change: RevisionChange, old: Vec<Pin>, new: Vec<Pin>, mark: str = "") -> str {
+    let from = short_id(change.from)
+    let to = short_id(change.to)
+    if previous(old, change.id) is .Some(before) && previous(new, change.id) is .Some(after) {
+        let names = [tag_name(before), tag_name(after)]
+        if !names[0].is_empty() && !names[1].is_empty() && names[0] != names[1] {
+            from = names[0].clone()
+            to = names[1].clone()
+        }
+    }
+    if from == to { return "$mark$from$mark, new settings" }
+    "$mark$from$mark → $mark$to$mark"
 }
 
 pub fn revision_change(dir: str, old: Pin, new: Pin) -> RevisionChange needs { std.sys.Host } fails { Fault } {

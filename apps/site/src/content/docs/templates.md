@@ -1,11 +1,13 @@
 ---
-title: Write a template or a recipe
-description: Ask for typed answers, render file names and contents, test the result, or adapt a repository you don't control.
+title: Write a template
+description: Ask questions, fill in names, leave out optional files and test the result. Or adapt a repository that you do not control.
 sidebar:
-  label: Write and test a template
+  label: Write a template
 ---
 
-This starter asks for a service name and lets the team choose whether to include metrics. Create these three files in a new `starter` directory. If it's a Git repository, commit them before you test.
+Any repository works as a template without changes. Add an `afterborn.template.toml` file when you want to ask questions or change files for each project.
+
+This example has three files.
 
 ```text
 starter/
@@ -15,9 +17,9 @@ starter/
     status
 ```
 
-## Ask for answers
+## Ask questions
 
-Save this as `starter/afterborn.template.toml`. The service name must start with a lowercase letter and contain 2 to 48 characters.
+Save this as `starter/afterborn.template.toml`.
 
 ```toml
 format = 1
@@ -51,22 +53,24 @@ name = "service needs a name"
 error = "MISSING_ANSWER"
 ```
 
-## Write the files
+`include` leaves out the `metrics` folder when the answer is no.
 
-Save these two lines in `starter/service.conf.ab`. Keep the final newline. Afterborn renders the text and drops the `.ab` suffix.
+## Fill in the answers
+
+Save this as `starter/service.conf.ab`. Afterborn fills in files that end in `.ab` and removes the ending. It copies all other files as they are.
 
 ```text
 name={{ name }}
 tags={% for tag in tags %}{{ tag }},{% endfor %}
 ```
 
-Put the word `ready` in `starter/metrics/status`. A file without `.ab` keeps its contents. The include rule omits the whole metrics directory when `metrics` is false.
+Put any text in `starter/metrics/status`.
 
-For names, try `src/{{ name|slug }}/entry.ab`. For blocks of text, use `{% if metrics %}enabled{% else %}disabled{% endif %}`. You can read nested values with `{{ owner.name }}`. Filters include `upper`, `lower`, `trim`, `slug`, `kebab` and `snake`.
+You can also use answers in file and folder names, for example `src/{{ name|slug }}/entry.ab`. The filters are `upper`, `lower`, `trim`, `slug`, `kebab` and `snake`. For optional text, use `{% if metrics %}on{% else %}off{% endif %}`.
 
-## Run the cases
+## Test it
 
-From the parent of `starter`, inspect the inputs, run the cases and make a preview.
+Each `[[tests]]` entry gives answers and the files or the error that you expect.
 
 ```sh
 afterborn template inspect ./starter
@@ -74,9 +78,9 @@ afterborn template test ./starter
 afterborn init ./starter orders --data name=orders --data metrics=false --dry-run
 ```
 
-The first case checks the rendered bytes and a missing path. The second expects a specific diagnostic. Add cases before you change a question or filename. When you're ready to ask for values in a terminal, use `afterborn init ./starter orders --ask`.
+If the template is a Git repository, commit your changes before you use it.
 
-## Choose the value type
+## Question types
 
 | Type | Example |
 | --- | --- |
@@ -89,13 +93,11 @@ The first case checks the rendered bytes and a missing path. The second expects 
 | `list` | `default = ["http", "jobs"]` |
 | `object` | `default = { name = "Team" }` |
 
-A default such as `"{{ name|upper }}"` can use an earlier answer. To ask whether metrics should be public, add a boolean question named `public` after `metrics`. Set `when = "metrics"` and `default = false` to keep metrics private unless the user opts in.
+To ask a question only in some cases, add `when = "metrics"`. A default can use an earlier answer, for example `"{{ name|upper }}"`.
 
-If `metrics` is false, Afterborn skips `public`. A later question with `when = "public"` then fails with `HIDDEN_ANSWER`. To include files only for public metrics, keep the `metrics/**` rule above and add a second `[[include]]` rule for the same paths with `when = "public"`. Afterborn stops at the first false condition.
+## Give answers
 
-If the choices for `v` are `["3.11", "3.12"]`, use `--data 'v="3.11"'` in a POSIX shell. The inner quotes tell Afterborn to read a string. Without them, `--data v=3.11` supplies a number. In a JSON data file, use `{"v":"3.11"}`.
-
-Use `--data-file` for JSON or TOML values. For example, put this in `answers.json`.
+In a terminal, `afterborn init ./starter orders --ask` asks each question. For scripts, use `--data` or a file.
 
 ```json
 {"name":"orders","metrics":true,"tags":["web","payments"]}
@@ -105,11 +107,13 @@ Use `--data-file` for JSON or TOML values. For example, put this in `answers.jso
 afterborn init ./starter orders --data-file answers.json --dry-run
 ```
 
-A command-line value wins over a data file. Next come project overrides, previously accepted answers and template defaults. The lock and plan can include public answers. Keep passwords and tokens out of them. Secret questions can't supply rendered file contents, paths or saved answers.
+`--data` wins over the file. To pass a number as text, add quotes inside: `--data 'v="3.11"'`.
+
+Do not use answers for passwords or tokens. The project stores them.
 
 ## Adapt a repository with a recipe
 
-You can still rename paths and change names if the upstream team never adds an Afterborn template. Save this separate file as `service.toml`.
+A recipe changes a repository that you do not control. Save it as `service.toml` in your own folder.
 
 ```toml
 format = 1
@@ -136,7 +140,7 @@ paths = ["metrics/**"]
 when = "include_metrics"
 ```
 
-The recipe omits internal files, rewrites a literal service name and renames its source directory. The metrics switch controls a subtree. Choose an upstream repository with a compatible 3.x tag, such as `v3.0.0`. That tag should include `service.conf` and `src/example-service` under `examples/service`.
+This recipe leaves out some files, puts your service name in place of `example-service`, and makes the metrics optional.
 
 ```sh
 afterborn init ./upstream orders --subdir examples/service \
@@ -144,6 +148,4 @@ afterborn init ./upstream orders --subdir examples/service \
   --data service_name=orders --dry-run
 ```
 
-When you accept, the project keeps a copy in `recipes/service.toml`. Upstream keeps its original files. You can [add a separate CI source](./layers.md) to supply the pipeline.
-
-If you rename a question after publishing a template, [migrate its saved answers](./migrations.md).
+The project keeps a copy in `recipes/service.toml`. If you rename a question later, [add a migration](./migrations.md).

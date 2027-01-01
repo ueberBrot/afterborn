@@ -1,0 +1,131 @@
+namespace afterborn
+
+const ARCHIVE_LIMIT: u64 = 67_108_864
+const RELEASE_API: str = "https://api.github.com/repos/ueberBrot/afterborn/releases"
+
+priv fn cli_archive() -> str {
+    let target = if std.os.target() is .MacOs { "macos-arm64" }
+        else if std.os.host_cpu() is .Aarch64 { "linux-arm64" } else { "linux-x86_64" }
+    "afterborn-$target.tar.gz"
+}
+
+priv fn release_number(value: str) -> bool {
+    if value.is_empty() || value.len() > 62 || value.contains("-") || value.contains("+") { return false }
+    (try semver.Version.parse(value)).is_ok()
+}
+
+priv fn newer_release(value: str) -> bool {
+    let version = semver.Version.parse(value) ?? return false
+    let current = semver.Version.parse(VERSION) ?? return false
+    version.cmp_precedence(current) is .Greater
+}
+
+priv fn bad_release() -> Fault {
+    problem(6, "CLI_RELEASE", "GitHub did not return a complete stable release for this system. Check the release tag and downloads or use upgrade --from DIR with a verified release.")
+}
+
+priv fn bad_archive() -> Fault {
+    problem(5, "CLI_ARCHIVE", "The release archive or its checksum is invalid. Download the archive for this system and its matching SHA256SUMS.txt again from a trusted release.")
+}
+
+priv service ReleaseDownloads {
+    fn get(url: str, limit: u64, binary: bool) -> HttpDownload fails { Fault };
+}
+
+priv layer GitHubDownloads: ReleaseDownloads needs { std.sys.Host, std.os.Libc, SecureHttp } {
+    fn get(url: str, limit: u64, binary: bool) -> HttpDownload fails { Fault } {
+        secure_get(url, limit, binary) catch {
+            Fault { status: 130, .. } => fail problem(130, "CANCELLED", "The download was interrupted. No changes applied."),
+            _ => fail problem(6, "CLI_DOWNLOAD", "Could not download the release over HTTPS. Check GitHub access and trusted certificates or use upgrade --from DIR."),
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ReleaseAsset { name: str, state: str, size: u64, digest: str }
+
+@derive(std.Json)
+priv struct ReleaseInfo { tag_name: str, draft: bool, prerelease: bool, assets: Vec<ReleaseAsset> }
+
+priv struct PublishedCli { version: str, size: u64, checksum: str }
+
+priv fn published_cli(requested: str) -> PublishedCli needs { ReleaseDownloads } fails { Fault } {
+    let selector = if requested.is_empty() { "latest" } else { "tags/v$requested" }
+    let page = ReleaseDownloads.get("$RELEASE_API/$selector", 1_048_576, false)?
+    if page.status == 404 {
+        fail problem(6, "CLI_NOT_PUBLISHED", "No matching Afterborn release is available. Check the release number or keep using your current build.")
+    }
+    if page.status == 403 || page.status == 429 {
+        fail problem(6, "CLI_RATE_LIMIT", "GitHub refused the release request. Try again later or use upgrade --from DIR.")
+    }
+    if page.status != 200 { fail bad_release() }
+    let text = std.text.from_utf8(page.bytes) catch { _ => fail bad_release() }
+    let info = std.json.decode<ReleaseInfo>(text) catch { _ => fail bad_release() }
+    let version = std.text.strip_prefix(info.tag_name, "v") catch { _ => fail bad_release() }
+    if info.draft || info.prerelease || !release_number(version) || !requested.is_empty() && requested != version { fail bad_release() }
+    let archive = cli_archive()
+    let matches = info.assets.filter { a => a.name == archive }
+    if matches.len() != 1 { fail bad_release() }
+    let asset = matches[0].clone()
+    let checksum = std.text.strip_prefix(asset.digest, "sha256:") catch { _ => fail bad_release() }
+    if asset.state != "uploaded" || asset.size == 0 || asset.size > ARCHIVE_LIMIT || checksum.len() != 64 || !git_oid(checksum) { fail bad_release() }
+    PublishedCli { version, size: asset.size, checksum }
+}
+
+priv fn release_redirect(headers: http.ClientHeaders) -> str fails { Fault } {
+    let locations = headers.get_all("location")
+    if locations.len() != 1 || !(locations[0].starts_with("https://release-assets.githubusercontent.com/") ||
+        locations[0].starts_with("https://objects.githubusercontent.com/")) { fail bad_release() }
+    locations[0].clone()
+}
+
+priv fn download_cli(release: PublishedCli) -> Vec<u8> needs { ReleaseDownloads } fails { Fault } {
+    let url = "https://github.com/ueberBrot/afterborn/releases/download/v${release.version}/${cli_archive()}"
+    let page = ReleaseDownloads.get(url, release.size, true)?
+    if page.status == 302 || page.status == 307 {
+        page = ReleaseDownloads.get(release_redirect(page.headers)?, release.size, true)?
+    }
+    if page.status != 200 || page.bytes.len() != release.size { fail bad_release() }
+    verified_binary(page.bytes, release.checksum)?
+}
+
+priv fn local_cli(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    let archive = cli_archive()
+    let sums = std.sys.Fs.read_regular_bounded_nofollow("$dir/SHA256SUMS.txt", 65_536) catch { _ => fail bad_archive() }
+    let lines = sums.to_str() catch { _ => fail bad_archive() }
+    let checksum = ""
+    for line in lines.lines() {
+        let fields = line.replace("\t", " ").split(" ").filter { value => !value.is_empty() }
+        if fields.len() < 2 || fields[1] != archive { continue }
+        if !checksum.is_empty() || fields.len() != 2 || fields[0].len() != 64 || !git_oid(fields[0]) { fail bad_archive() }
+        checksum = fields[0].clone()
+    }
+    if checksum.is_empty() { fail bad_archive() }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/$archive", ARCHIVE_LIMIT) catch { _ => fail bad_archive() }
+    verified_binary(bytes.view_of(), checksum)?
+}
+
+priv fn verified_binary(archive: [u8], expected: str) -> Vec<u8> fails { Fault } {
+    if std.enc.hex_str(std.crypto.sha256(archive)) != expected { fail bad_archive() }
+    let data = std.compress.gzip.decompress(archive, 134_217_728) catch { _ => fail bad_archive() }
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(data)
+    reader.finish()
+    let program = std.bytes.Bytes.new()
+    let selected = false
+    loop {
+        let step = reader.next() catch { _ => fail bad_archive() }
+        match step {
+            .Entry(header) => {
+                selected = header.path == "afterborn"
+                if selected && (!(header.kind is .Regular) || header.size == 0 || header.size > ARCHIVE_LIMIT || program.len() > 0) { fail bad_archive() }
+            },
+            .Data { at, len } => { if selected { program.push_bytes(reader.buffer()[at..at+len]) } },
+            .EntryEnd => (),
+            .End => break,
+            .NeedMore => fail bad_archive(),
+        }
+    }
+    if program.len() == 0 { fail bad_archive() }
+    std.bytes.Bytes.into_vec(move program)
+}

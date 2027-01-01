@@ -1,15 +1,15 @@
 ---
 title: Rename questions and files
-description: Carry accepted answers and paths across template versions while preserving local edits.
+description: Rename a question or move a file in your template without breaking existing projects.
 sidebar:
-  label: Version migrations
+  label: Rename and move
 ---
 
-Suppose version 1 calls a service `project`. In version 2 you want the question to be `service`. Tell Afterborn how to reuse the value so each team doesn't have to answer again.
+If you rename a question or move a file, add a migration. Projects then keep their answers and their edits.
 
-## Declare a version
+## Add a migration
 
-Give the template a semantic version in `afterborn.template.toml` or use a semantic Git tag. Include a migration for each change. In this example version 2 also moves a configuration file.
+Here version 2 renames the question `project` to `service` and moves a file. Add this to `afterborn.template.toml`.
 
 ```toml
 format = 1
@@ -33,68 +33,42 @@ from = "service.conf"
 to = "config/service.conf"
 ```
 
-Use the new question and final rendered path in the new template. Paths in the migration are relative to the source's destination. Afterborn accounts for the old path before it merges project edits.
+`version` is the version of your template. If you use Git tags such as `v2.0.0`, you can leave it out. `at` is the version that made the change. Use the new names in your template files.
 
-The old name stays reserved. On a fresh install or a later update, a new file that renders to `service.conf` will still move to `config/service.conf`. If both files render, their paths collide. Use a different name such as `service.example.conf` for a new example.
+Keep old migrations in later releases. A project can skip versions, and Afterborn then runs all steps in order.
 
-## Review the move
+Do not use an old filename again. Afterborn moves a new `service.conf` to `config/service.conf` as well.
 
-In a project that follows the new release, inspect the steps and preview the result.
+## Test the migration
 
-```sh
-afterborn template inspect ../starter
-afterborn plan --save ../move.json
-afterborn diff --plan ../move.json
-afterborn update --plan ../move.json
-```
-
-If you need to change the answer at the same time, use the new name in the plan, for example `--data service=payments`. A new project starts with the final questions and files.
-
-## When Git pairs the wrong files
-
-`AMBIGUOUS_MOVE` means a rename could send an edit to the wrong path or change a file you chose to keep or replace. Afterborn leaves your project alone. Check the history of both paths with `git log -- old new`. If several files look alike, ask the maintainer to move one per release and update through those releases in order.
-
-Suppose `old` and `new` originally had different contents. You edited `old` and deleted `new`. The template now moves `old` to `new`. If both files have [manual ownership](./ownership.md), you can keep your edited `old` and restore the upstream `new` in one plan.
+In a project that uses the old version, preview the update.
 
 ```sh
-afterborn plan --keep-local old --take-upstream new --save ../restore.json
-afterborn diff --plan ../restore.json
-afterborn update --plan ../restore.json
+afterborn plan
+afterborn diff
 ```
 
-If `new` has the same content and file mode as before, omit `--take-upstream new`. Afterborn keeps your deletion. To bring the file back, restore it from Git history and commit it.
+## Fix common problems
 
-## When a file becomes a directory
-
-A template can replace a file named `config` with a directory containing `config/service.toml`. If Git can merge the change cleanly, apply it as usual. If the new child has a conflict, Git may be unable to restore the original file on abort. Afterborn stops before writing and reports `CONFLICT_PARENT`.
-
-Review the original file with `git log -p -- config`. Keep any content you need and commit the file's removal separately. You can also update through an intermediate release that removes the file first. Run `afterborn plan` again to review the conflict.
-
-## Keep earlier steps
-
-An update runs steps after the accepted version through the target version, oldest first. Steps for the same version run in declaration order. Keep previously published steps unchanged in later releases.
+| Message | What to do |
+| --- | --- |
+| `AMBIGUOUS_MOVE` | Several files look alike. Move one file in each release. |
+| `CONFLICT_PARENT` | A file became a folder and has a conflict. Commit the removal of the old file, then plan again. |
+| `MIGRATION_BASE` | The project has no known version. Follow the next section. |
 
 ## Recover an unversioned project
 
-`MIGRATION_BASE` means Afterborn can't tell which steps to run. Keep the existing project and lock. First accept a version that has the original questions and paths, a declared version and no migrations. Ask the template maintainer for a copy if you need one.
+Afterborn needs to know where to start. First update the project to the last template version before the migration. This version must have a `version` and no migrations. For example, use 1.9.0 if the migration starts at 2.0.0.
 
-Suppose the last version before the rename declares `version = "1.9.0"` and the migration starts at `2.0.0`. Start with the source that defines the migration.
+- For a Git template, set `ref = "refs/tags/v1.9.0"` in `afterborn.toml` in place of the old `ref` or `version`.
+- For a local folder, put the 1.9.0 files in that folder.
+- For a recipe, put the 1.9.0 recipe in the project.
 
-### Git template
-
-Save your original selector. In the project's `afterborn.toml`, set the `app` source to `ref = "refs/tags/v1.9.0"`. If you follow a version range, replace the `version` setting with that `ref`. Commit the change.
-
-### Directory template
-
-Keep a separate copy of the newer directory. Put the complete 1.9.0 snapshot at the source path in `afterborn.toml`. It should include the old files and a versioned `afterborn.template.toml`. Leave the Git selector unset.
-
-### Project recipe
-
-Use the recipe path in `afterborn.toml`, for example `recipes/service.toml`. Save the new recipe, then commit the versioned 1.9.0 recipe in the project. Changing the upstream tag alone leaves the project recipe in place. If the recipe needs an older source tree, select that tree too.
+Commit the change.
 
 ### Review both steps
 
-With 1.9.0 in place, run these commands from the project. Inspect the diff before updating.
+Update to the old version.
 
 ```sh
 afterborn plan --source app --save ../bridge.json
@@ -102,7 +76,7 @@ afterborn diff --plan ../bridge.json
 afterborn update --plan ../bridge.json
 ```
 
-Restore the original selector, the newer directory or the new recipe. Commit any changes to `afterborn.toml` and the recipe. Review and apply the migration.
+Then restore the original `ref`, folder or recipe, and commit. Update again to run the migration.
 
 ```sh
 afterborn plan --source app --save ../upgrade.json
@@ -110,5 +84,3 @@ afterborn diff --plan ../upgrade.json
 afterborn update --plan ../upgrade.json
 afterborn check --frozen
 ```
-
-The project now uses the new question and path. Check `git show --stat HEAD` before sharing the update. Afterborn won't reverse a migration on downgrade.

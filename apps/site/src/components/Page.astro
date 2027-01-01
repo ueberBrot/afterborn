@@ -1,0 +1,169 @@
+---
+import italic from "@fontsource-variable/newsreader/files/newsreader-latin-standard-italic.woff2?url";
+
+import { blood, compare, docs, github, home, source } from "../links.ts";
+import Head from "./Head.astro";
+import SourceLink from "./SourceLink.astro";
+import Wordmark from "./Wordmark.astro";
+
+import "../styles/front.css";
+
+interface Props {
+  title: string;
+  description: string;
+}
+
+const { title, description } = Astro.props;
+const url = new URL(Astro.url.pathname, Astro.site);
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:site_name" content="Afterborn" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content={url.href} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href={url} />
+    <link rel="icon" href={`${home}mark.svg`} type="image/svg+xml" />
+    <Head />
+    <style is:inline>
+      @media (prefers-reduced-motion: no-preference) {
+        @view-transition {
+          navigation: auto;
+        }
+      }
+    </style>
+    <link rel="preload" as="font" href={italic} type="font/woff2" crossorigin />
+  </head>
+  <body>
+    <a class="skip" href="#main">
+      Skip to content
+    </a>
+    <header class="wrap top">
+      <Wordmark />
+      <nav aria-label="Main">
+        <a href={docs()}>Docs</a>
+        <a
+          href={compare}
+          aria-current={url.pathname === compare ? "page" : undefined}
+        >
+          Compare
+        </a>
+        <a class="wide" href={docs("commands")}>
+          Commands
+        </a>
+        <a class="wide" href={docs("agents")}>
+          Agents
+        </a>
+        <SourceLink />
+      </nav>
+    </header>
+    <main id="main">
+      <slot />
+    </main>
+    <footer class="wrap footer">
+      <Wordmark />
+      <nav aria-label="Project">
+        <a href={docs()}>Docs</a>
+        <a href={compare}>Compare</a>
+        <a href={github}>GitHub</a>
+        <a href={docs("trust")}>Privacy</a>
+        <a href={source("SECURITY.md")}>Security</a>
+        <a href={blood}>Blood</a>
+        <a href={`${home}fonts.txt`}>Font licenses</a>
+      </nav>
+    </footer>
+    <script>
+      import "../motion.ts";
+    </script>
+  </body>
+</html>
+
+<style>
+  .top,
+  .top nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.4rem 1rem;
+  }
+  .top {
+    padding-block: clamp(1.2rem, 2vw, 1.8rem);
+  }
+  .top nav {
+    column-gap: clamp(1rem, 2.8vw, 2.45rem);
+  }
+  .top a,
+  .top :global(.source-link) {
+    font: 550 1.05rem/1.5 var(--body);
+    color: var(--ink);
+    text-decoration: none;
+    padding-block: 0.6rem;
+  }
+  .top a[aria-current] {
+    text-decoration: underline;
+    text-decoration-color: var(--ruby);
+    text-underline-offset: 0.4em;
+  }
+  .top :global(.source-link) {
+    margin-inline-start: 1rem;
+  }
+  @media (width < 49rem) {
+    .wide {
+      display: none;
+    }
+    .top :global(.source-link) {
+      margin: 0;
+    }
+  }
+  @media (width < 31rem) {
+    .top {
+      padding-block: 0.9rem;
+    }
+    .top nav {
+      column-gap: 0.85rem;
+    }
+    .top a,
+    .top :global(.source-link) {
+      font-size: 0.98rem;
+    }
+    .top :global(.brand) {
+      font-size: 1.6rem;
+    }
+    .top :global(.brand img) {
+      width: 1.4rem;
+    }
+  }
+  @media (width < 25rem) {
+    .top nav {
+      column-gap: 0.7rem;
+    }
+    .top :global(.source-link svg) {
+      display: none;
+    }
+  }
+  @media (width < 23rem) {
+    .top :global(.source-link) {
+      display: none;
+    }
+  }
+  @media (width < 19rem) {
+    .top,
+    .top nav {
+      justify-content: center;
+    }
+  }
+  @media (height < 30rem) {
+    .top {
+      padding-block: 0.35rem;
+    }
+  }
+</style>

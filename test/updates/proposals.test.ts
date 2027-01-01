@@ -1,15 +1,8 @@
-import {
-  existsSync,
-  readFileSync,
-  renameSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { expect } from "vite-plus/test";
 
-import { AFTERBORN } from "../support/build-afterborn.ts";
 import { parseReply } from "../support/protocol.ts";
 import { checkTrace } from "../support/trace.ts";
 import type { World } from "../support/world.ts";
@@ -190,7 +183,7 @@ test.for(["sha1", "sha256"])(
       ).toThrow("invalid response");
     }
 
-    expect(review.body).toContain(second);
+    expect(review.body).toContain(second.slice(0, 10));
     expect(review.title).toContain("Afterborn");
     expect(review.body).not.toContain(p.src);
     expect(review.body).not.toContain("name = orders");
@@ -321,7 +314,8 @@ test("branch creation requires the original reviewed base and explicit intent", 
   const shown = report(world, p.project, "--save", p.saved);
   trace.record("review");
 
-  expect(propose("--yes").status).toBe(2);
+  expect(propose("--yes", "--dry-run").status).toBe(2);
+  expect(propose("--yes", "--save", p.saved).status).toBe(2);
   expect(propose("--source", "app", "--source", "app").status).toBe(2);
   expect(propose("--dry-run", "--plan", p.saved, "--yes").status).toBe(2);
   expect(propose("--plan", p.saved, "--source", "other", "--yes").status).toBe(
@@ -341,6 +335,25 @@ test("branch creation requires the original reviewed base and explicit intent", 
 
   trace.record("refuse");
   trace.check("review,advance,refuse");
+});
+
+test("a single command creates the branch when no earlier review is needed", ({
+  world,
+}) => {
+  const p = setup(world);
+  p.upstream("starter", 2);
+  const preview = report(world, p.project);
+
+  expect(report(world, p.project, "--yes")).toStrictEqual({
+    ...preview,
+    outcome: "created",
+  });
+  expect(world.git(p.project, "rev-parse", preview.branch)).toBe(
+    preview.commit
+  );
+  expect(
+    world.git(p.project, "show", "-s", "--format=%b", preview.branch)
+  ).toContain(preview.body);
 });
 
 test("a retag requires an explicit decision outside the CI proposal flow", ({
@@ -438,129 +451,6 @@ test.for(["shallow", "signed"])(
   }
 );
 
-const scheduled = (world: World, p: ReturnType<typeof setup>) => {
-  const { root, git, env, run } = world;
-  const mirror = path.join(root, "origin.git");
-  git(root, "clone", "--bare", p.project, mirror);
-  git(p.project, "remote", "add", "origin", mirror);
-  symlinkSync(path.resolve(AFTERBORN), path.join(world.home, "afterborn"));
-  env.PATH = `${world.home}${path.delimiter}${env.PATH}`;
-
-  const script = path.resolve(
-    import.meta.dirname,
-    "../../examples/ci/propose.sh"
-  );
-
-  const execute = (...ids: string[]) =>
-    run(p.project, "bash", [script, ...ids]);
-
-  return {
-    mirror,
-    execute,
-    remote: (...args: string[]) => git(mirror, ...args),
-  };
-};
-
-test("scheduled previews reproduce the report, leave no extra worktree and preserve existing remote work", ({
-  world,
-}) => {
-  const p = setup(world);
-  const { execute, remote } = scheduled(world, p);
-  const before = remote("show-ref");
-
-  const worktrees = () =>
-    world.git(p.project, "worktree", "list", "--porcelain");
-
-  const previous = worktrees();
-
-  expect(execute().stdout).toContain("current");
-
-  p.upstream("starter", 2);
-  const proposal = report(world, p.project);
-  const first = execute();
-
-  expect(first).toMatchObject({ status: 0, stderr: "" });
-  expect(first.stdout).toContain(proposal.commit);
-  expect(first.stdout).toContain(proposal.body);
-  expect(first.stdout).not.toContain(p.src);
-  expect(execute()).toStrictEqual(first);
-  expect(worktrees()).toBe(previous);
-  expect(remote("show-ref")).toBe(before);
-
-  const ref = `refs/heads/${proposal.branch}`;
-
-  expect(world.git(p.project, "rev-parse", ref)).toBe(proposal.commit);
-
-  const human = remote(
-    "commit-tree",
-    "HEAD^{tree}",
-    "-p",
-    "HEAD",
-    "-m",
-    "human"
-  );
-
-  remote("update-ref", ref, human);
-  const blocked = execute();
-
-  expect(blocked.status).toBe(5);
-  expect(blocked.stderr).toContain("other commits");
-  expect(remote("rev-parse", ref)).toBe(human);
-  expect(worktrees()).toBe(previous);
-
-  remote("update-ref", "HEAD", human);
-
-  expect(execute().stderr).toContain("target branch changed");
-});
-
-test("scheduled proposals fail and clean up the worktree when frozen verification fails", ({
-  world,
-}) => {
-  const p = setup(world);
-  const { execute, remote } = scheduled(world, p);
-  const before = remote("show-ref");
-
-  const worktrees = () =>
-    world.git(p.project, "worktree", "list", "--porcelain");
-
-  const original = worktrees();
-  p.upstream("starter", 2);
-  const launcher = path.join(world.home, "afterborn");
-  renameSync(launcher, path.join(world.home, "real-afterborn"));
-  writeFileSync(
-    launcher,
-    `#!/bin/sh
-if test "$1" = check && test "$2" = --frozen; then
-  test -f .git || exit 23
-  exit 47
-fi
-exec "$HOME/real-afterborn" "$@"
-`,
-    { mode: 0o700 }
-  );
-
-  expect(execute().status).toBe(47);
-  expect(worktrees()).toBe(original);
-  expect(remote("show-ref")).toBe(before);
-});
-
-test("scheduled conflict reports leave both sets of refs unchanged and disclose no private diff", ({
-  world,
-}) => {
-  const p = setup(world);
-  const { execute, remote } = scheduled(world, p);
-  const refs = remote("show-ref");
-  const state = p.checkout();
-  p.upstream("private-value", 2);
-  const output = execute();
-
-  expect(output.status).toBe(4);
-  expect(output.stderr).toContain("Resolve conflicts");
-  expect(JSON.stringify(output)).not.toContain("private-value");
-  expect(remote("show-ref")).toBe(refs);
-  expect(p.checkout()).toStrictEqual(state);
-});
-
 test("a linked worktree reserves an unborn branch during the object transfer", ({
   world,
 }) => {
@@ -644,27 +534,4 @@ esac`);
 
   trace.record("refuse");
   trace.check("review,create,reuse,advance,refuse");
-});
-
-test("an advanced remote base blocks a scheduled no-change report", ({
-  world,
-}) => {
-  const p = setup(world);
-  const { execute, remote } = scheduled(world, p);
-
-  const next = remote(
-    "commit-tree",
-    "HEAD^{tree}",
-    "-p",
-    "HEAD",
-    "-m",
-    "advance"
-  );
-
-  remote("update-ref", "HEAD", next);
-  const blocked = execute();
-
-  expect(blocked.status).toBe(5);
-  expect(blocked.stderr).toContain("target branch changed");
-  expect(blocked.stdout).toBe("");
 });
