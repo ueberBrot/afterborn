@@ -4,6 +4,8 @@ import story from "../story.json";
 import { phases } from "./history.ts";
 
 import "./demo.css";
+
+const releases = [phases.local, phases.clean, phases.resolved, phases.next];
 ---
 
 <div class="tinted">
@@ -13,13 +15,50 @@ import "./demo.css";
     aria-labelledby="demo-title"
   >
     <div>
-      <h2 id="demo-title">What survives an update?</h2>
+      <h2 id="demo-title">
+        What survives <em>an update?</em>
+      </h2>
       <p>
-        You rename a service in your project. The template changes the version.
-        Git can keep both edits because they touch different lines.
+        You rename a service, then the template changes its version. You keep
+        both edits.
       </p>
-      <p>What if the next update changes the name, too?</p>
-      <a href={docs("conflicts")}>Resolve a conflict in Git</a>
+      <p>What if the template changes the name too? Try it.</p>
+      <svg class="history" viewBox="0 0 450 138" aria-hidden="true" fill="none">
+        <text x="0" y="49">
+          Template
+        </text>
+        <text x="0" y="117">
+          Project
+        </text>
+        {releases.map(({ release }, index) => (
+          <g
+            transform={`translate(${125 + index * 97} 0)`}
+            data-release={release}
+            data-applied={index === 0 || undefined}
+          >
+            <text x="0" y="17" text-anchor="middle">
+              {release}
+            </text>
+            {index > 0 && <path d="M-91 43H-6" class="upstream" />}
+            <path class="upstream" d="M0 43C0 75 20 79 20 111" />
+            <path class="bud" d="M8 73Q9 54 23 55Q21 68 8 73Z" />
+            <circle class="upstream" cx="0" cy="43" r="6" />
+            {index > 0 && <path class="local" d="M-71 111H14" />}
+            <circle class="local" cx="20" cy="111" r="6" />
+            <g class="knot">
+              <circle cx="10" cy="78" r="13" fill="var(--ruby)" />
+              <path
+                d="M5 73l10 10M5 83l10-10"
+                stroke="var(--night)"
+                stroke-width="2.5"
+              />
+            </g>
+          </g>
+        ))}
+      </svg>
+      <a class="line-link" href={docs("conflicts")}>
+        Resolve a conflict in Git
+      </a>
     </div>
     <div class="example">
       <div class="file">
@@ -72,7 +111,7 @@ import "./demo.css";
             {phases.local.message}
           </p>
           <label class="edit" for="service-name">
-            <span>Project name</span>
+            <span>Service name</span>
             <input
               id="service-name"
               name="service"
@@ -108,7 +147,9 @@ import "./demo.css";
           </div>
         </form>
       </div>
-      <p class="privacy">Local example. Your input stays in this tab.</p>
+      <p class="privacy">
+        This demo runs in your browser. It does not touch your files.
+      </p>
       <details class="walkthrough">
         <summary>Read the update step by step</summary>
         <ol>

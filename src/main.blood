@@ -69,7 +69,7 @@ pub fn report(args: Vec<str>) -> u8 needs { std.sys.Host, Publish, SecureHttp, s
                 fail usage("MCP reserves standard output for protocol messages. Start it without display flags.")
             }
             let host = mcp_host(request)?
-            serve_mcp(host)?
+            serve_mcp(mut host)?
             return 0
         }
         dispatch(request)?
@@ -116,6 +116,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
 priv fn dispatch(q: Request) -> Reply needs { std.sys.Host, Publish, SecureHttp, std.os.Libc } fails { Fault, std.sys.IoError } {
     match q.command {
         "version" => Reply { text: "afterborn $VERSION", data: "{\"version\":${quote(VERSION)}}" },
+        "upgrade" | "uninstall" => { provide { GitHubDownloads } { manage_installation(q)? } },
         "help" => help(q)?,
         "guide" => guide(q)?,
         "doctor" => doctor()?,

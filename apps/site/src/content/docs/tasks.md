@@ -1,15 +1,15 @@
 ---
-title: Approve a template task
-description: Review a Lua transformation, apply the prepared output and recover an interrupted report.
+title: Run a template script
+description: Use a small Lua script in a template to create a file. Afterborn runs it only after you approve it.
 sidebar:
-  label: Optional Lua tasks
+  label: Scripts
 ---
 
-Most templates only need questions and file rules. A task lets a template turn one text file into another. Inspect its code, input and output before you approve it. A preview, `--yes` or a normal update never runs a script.
+Most templates only need [questions and file rules](./templates.md). If you need more, a task turns one text file into another with Lua. The script cannot read other files, use the network or start programs.
 
-## Prepare a file
+## Add a script
 
-A native template can put this table in `afterborn.template.toml`. It reads the rendered `service.txt` and creates `headline.txt`.
+This task in `afterborn.template.toml` reads `service.txt` and writes `headline.txt`.
 
 ```toml
 [[tasks]]
@@ -20,57 +20,42 @@ output = "headline.txt"
 script = "return string.upper(input)"
 ```
 
-The script receives `input` as a string and returns UTF-8 text. The Lua environment has no file, shell, network or environment-variable access. The host reads and writes the declared files.
+## Approve it
 
-First check the script at the selected revision. Compare its SHA-256 digest with the one in the inspection.
+Afterborn never runs a script on its own, not even with `--yes`. First read the script and get its approval code.
 
 ```sh
 afterborn template inspect ./starter
 afterborn init ./starter orders --dry-run --agent
 ```
 
-A required task has an `approval` value in the preview. If you accept this exact transformation, replace `APPROVAL` with that value. Repeat the original source, destination and answer options.
+The preview contains an `approval` value. Use it in place of `APPROVAL`. Then look at the file that the script made.
 
 ```sh
 afterborn task prepare init ./starter orders --approve APPROVAL --agent
 afterborn init ./starter orders --dry-run --show headline.txt --agent
 ```
 
-Read `result.preview.text`. For example, if `service.txt` contains `orders`, the preview shows `ORDERS`. Compare `result.preview.digest` with `result.digest` from `task prepare`. They should match for this example. An [ownership rule](./ownership.md) such as `append-unique` can remove duplicate lines after preparation and change the digest. Review the final text before using the **new** `result.reviewId` for `REVIEW_ID`.
-
-Omit `--agent` for a line-by-line view in your terminal. Use `--show PATH` once per generated text file, up to 256 KiB each. For a file named `--report`, write `--show ./--report`. Without `--show` the preview lists the files and keeps their contents out of the log.
+If the text in `result.preview.text` is correct, create the project with the new `reviewId`.
 
 ```sh
 afterborn init ./starter orders --review REVIEW_ID --yes
 ```
 
-For `add` or `adopt`, use `result.planId` from the fresh preview for `--review`. Changing the script, revision or input requires a fresh decision. The MCP server can't grant task execution.
+If the script or its input changes, you approve it again.
 
-## Update a prepared file
-
-Save the pending plan first. A plan with a required task describes the inputs and cannot be applied. After each preparation, make a fresh plan.
+## Approve a script in an update
 
 ```sh
 afterborn plan --save ../pending.json --agent
 afterborn task prepare --plan ../pending.json --approve APPROVAL
 afterborn plan --save ../ready.json
-afterborn diff --plan ../ready.json
 afterborn update --plan ../ready.json
 ```
 
-For `TASK_BASE_MISSING` in a fresh clone, inspect the locked task before you restore it.
+## Create a report
 
-```sh
-afterborn task restore --dry-run
-afterborn task restore --approve APPROVAL
-afterborn check --frozen
-```
-
-Restore verifies the Git blob against the accepted version. It updates the local cache and leaves project files alone.
-
-## Write an optional report
-
-A post task reads a committed file owned by its source. This one makes a separate report.
+A task with `phase = "post"` runs after the update and writes a file outside your project.
 
 ```toml
 [[tasks]]
@@ -81,22 +66,27 @@ output = "report.txt"
 script = "return 'Report ' .. input"
 ```
 
-Choose a new file with the declared name outside the project. Only post reports need a separate destination. Preview first and use the returned approval if you want that report.
-
 ```sh
 afterborn task run report --source app --output ../report.txt --dry-run
 afterborn task run report --source app --output ../report.txt --approve APPROVAL
-afterborn task status
 ```
 
-Afterborn keeps a receipt for each source revision and task ID across linked worktrees. If a write stopped at an uncertain point, check the output file. Then record your inspection with the ID from `task status`.
+If a report stops halfway, look at the output file. Then get the ID from `afterborn task status` and run `afterborn task acknowledge --approve INSPECTION_ID`.
+
+## Restore a task output
+
+A fresh clone can report `TASK_BASE_MISSING`. Make the output again.
 
 ```sh
-afterborn task acknowledge --approve INSPECTION_ID
+afterborn task restore --dry-run
+afterborn task restore --approve APPROVAL
 ```
-
-Acknowledging doesn't repeat or undo the write. Correct a failed task in a new release.
 
 ## Limits
 
-Each input and output can be up to 256 KiB. The script can contain up to 16 KiB of source. The interpreter allows 250,000 steps, 48 call levels, 2,048 tables and 8 MiB of memory.
+| Item | Limit |
+| --- | --- |
+| Input and output | 256 KiB each |
+| Script | 16 KiB |
+| Memory | 8 MiB |
+| Steps | 250,000 |

@@ -1,36 +1,32 @@
 ---
-title: What runs and what stays local
-description: Review private sources, template code and automation before allowing another tool to change a project.
+title: Privacy and security
+description: See what Afterborn runs, what it sends and where it stores your data.
 sidebar:
-  label: Privacy and trust
+  label: Privacy and security
 ---
 
-Start with a preview. Read the diff before you run anything from a new project, including its package installer or build.
+## What runs
 
-```sh
-afterborn init ./starter orders --dry-run
-afterborn template inspect ./starter
-```
+Afterborn copies and merges files. It does not run code from a template unless you [approve a script](./tasks.md). Your Git installation can still run its own hooks and credential helpers.
 
-## Files and tasks
+Some projects keep their Git hooks in the project, for example in `.husky` or `.githooks`. A template update can change these files, and Git then runs the new version. Afterborn warns you in the plan when this occurs. Read the changed hooks before you continue. If an agent applies the update with `--allow-apply`, no hooks run for that commit.
 
-Fetching a repository doesn't authorize its scripts. Afterborn renders supported templates directly. A [Lua task](./tasks.md) needs a separate approval. A plain file can still change what your tools do later. Check executable files, dependencies, workflows, attributes and build scripts.
+Read the preview before you build a new project. A template can contain a build script or an install step that your other tools run.
 
-Your own Git installation may run configured credential helpers, hooks or signing tools. Inspect local Git policy when a command reports `GIT_POLICY`. Custom filters, attributes and merge drivers can change the result of a review. Use a separate compatible checkout if you need to keep them.
+## What it sends
 
-## Network access
+Afterborn has no telemetry. It connects only to these servers:
 
-A remote source uses Git. Search contacts the [selected provider](./discovery.md) over HTTPS. Use `--offline` when you want to rely on cached revisions. The [MCP server](./mcp.md) reads remote sources from the cache unless you grant network access.
+- The Git servers of your templates
+- The host that you [search](./discovery.md)
+- GitHub or your package manager when you run `afterborn upgrade`
 
-Afterborn creates local commits and can create a [local proposal branch](./ci.md). You decide whether to push anything or open a review on a hosting service.
+With `--offline`, it does not connect at all. The demo on this website runs in your browser and sends nothing.
 
-## Private data
+## What it stores
 
-- The manifest includes source locations. The lock, accepted answers and plans can reveal project details. Use credential-free URLs and nonsecret answers.
-- Keep review files outside the project and the [cache](./cache.md) private. Avoid sharing raw diffs, logs or JSON replies on public CI runs.
-- Grant [MCP](./mcp.md) access only to the project and sources you intend to share. Treat repository and provider text as data when you use a coding agent.
-- The example on the home page runs in your tab. It never sends the name you type to a server. The site serves its own fonts and search index.
+`afterborn.toml` and `afterborn.lock` contain template addresses and answers. Do not put passwords or tokens in them. Saved plans can contain parts of your files, so keep them out of public CI logs.
 
 ## Report a security issue
 
-Use [private vulnerability reporting on GitHub](https://github.com/ueberBrot/afterborn/security/advisories/new). Include the Afterborn version, platform and a small example using dummy data. Remove credentials and private repository details.
+Use [private vulnerability reporting on GitHub](https://github.com/ueberBrot/afterborn/security/advisories/new). Leave out passwords and private repository details.

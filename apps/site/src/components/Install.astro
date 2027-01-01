@@ -1,73 +1,72 @@
 ---
-import { docs, getStarted, github, release } from "../links.ts";
+import { docs, install, installNpm } from "../links.ts";
 import Command from "./Command.astro";
-
-const build =
-  "bun install --frozen-lockfile --ignore-scripts\nbun run vp run setup\nbun run vp run build\n./afterborn doctor";
 ---
 
 <div class="tinted">
-  <section id="install" class="wrap story">
-    <div>
-      <h2>{getStarted}</h2>
-      {release ? (
-        <p>
-          Install the CLI from a native archive or use npm. Both options run the
-          same Afterborn binary and need Git.
-        </p>
-      ) : (
-        <p>
-          Afterborn is in development. In a checkout, use Blood, Node and Bun to
-          build the CLI for Apple silicon or Linux. You’ll need Git to use it.
-        </p>
-      )}
-      <a class="line-link" href={docs("install")}>
-        {release ? "Verify your installation" : "See build requirements"}
-      </a>
-      <a class="line-link" href={docs()}>
-        Try your first update
-      </a>
+  <section class="wrap install" id="install">
+    <div class="reveal">
+      <h2>Install Afterborn.</h2>
+      <p>
+        One command puts the CLI in <code>~/.local/bin</code>. It runs on Apple
+        silicon Macs and 64-bit Linux. You need Git.
+      </p>
     </div>
-    {release ? (
-      <div class="downloads">
-        <h3>Native CLI</h3>
-        <p>
-          Read <a href={`${github}/blob/v${release}/install.sh`}>install.sh</a>{" "}
-          from the v{release} tag. Save it in your current directory.
-        </p>
-        <Command
-          text={`sh install.sh --version ${release}`}
-          label="Copy the native install command"
-        />
-        <a href={`${github}/releases/tag/v${release}`}>
-          Release notes, binaries and checksums
-        </a>
-        <h3>npm</h3>
-        <Command
-          text={`npm install -g @ueberbrot/afterborn@${release}`}
-          label="Copy the npm install command"
-        />
+    <div class="reveal">
+      <Command text={install} label="Copy the install command" />
+    </div>
+    <div class="reveal more">
+      <div>
+        <p>Do you have Node? You can use npm instead.</p>
+        <Command text={installNpm} label="Copy the npm install command" />
       </div>
-    ) : (
-      <Command text={build} label="Copy build commands" />
-    )}
+      <p>
+        <a class="line-link" href={docs()}>
+          Create your first project
+        </a>
+        <a class="line-link" href={docs("install")}>
+          More install options
+        </a>
+      </p>
+    </div>
   </section>
 </div>
 <style>
-  .downloads {
+  .install {
+    display: grid;
+    gap: clamp(1.8rem, 3vw, 2.6rem);
+    padding-block: clamp(4rem, 7.6vw, 8.5rem);
+  }
+  .install > div {
     min-width: 0;
   }
-  .downloads p {
+  p {
+    max-width: 36em;
+    font-size: clamp(1.1rem, 1rem + 0.29vw, 1.28rem);
+  }
+  p code {
+    white-space: nowrap;
+  }
+  .more {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: end;
+    gap: 1.8rem clamp(2rem, 5vw, 5rem);
+  }
+  .more div p {
+    margin-bottom: 0.8rem;
     font-size: 1.1rem;
   }
-  .downloads :global(.command) {
-    margin-block: 0.9rem;
-  }
-  h3:not(:first-child) {
-    margin-top: 2.1rem;
-  }
   .line-link {
-    margin-right: 1rem;
-    margin-top: 1.5rem;
+    margin-right: 1.3rem;
+  }
+  .install > div:nth-child(2) :global(.command) {
+    border-color: var(--faint);
+    font-size: clamp(0.92rem, 0.5rem + 0.72vw, 1.06rem);
+  }
+  @media (width < 50rem) {
+    .more {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 </style>

@@ -78,7 +78,7 @@ test("a prune preview distinguishes leaving the inventory from deleting a struct
 
   expect(preview.status).toBe(0);
   expect(preview.stdout).toContain(
-    '"app.json"  (remove from inventory, modify file)'
+    "app.json  (remove from inventory, modify file)"
   );
 
   const agent = run(...args, "--dry-run");

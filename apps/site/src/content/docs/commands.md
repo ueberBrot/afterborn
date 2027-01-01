@@ -1,12 +1,10 @@
 ---
 title: Command reference
-description: Look up Afterborn commands, options and examples for the terminal and coding agents.
+description: Look up every Afterborn command and option.
 tableOfContents:
   maxHeadingLevel: 2
 ---
-Use `afterborn help COMMAND` in a terminal. To list every flag and example as JSON, run `afterborn --help-all --agent`. The [exit codes](./diagnostics.md) tell you when a plan needs attention.
-
-The examples show separate ways to use each command. Run only the command that fits the state of your project.
+Run `afterborn help COMMAND` to see the same text in your terminal.
 
 ## Global options
 
@@ -21,7 +19,7 @@ The examples show separate ways to use each command. Run only the command that f
 
 ## init
 
-Create a project with its own Git history. See `afterborn guide overview`.
+Create a project with its own Git history.
 
 ```text
 afterborn init SOURCE [DEST]
@@ -57,7 +55,7 @@ afterborn init ./starter ./orders --yes
 
 ## adopt
 
-Connect an existing project at a known revision. See `afterborn guide adoption`.
+Connect an existing project at a known revision.
 
 ```text
 afterborn adopt SOURCE --base REV
@@ -93,7 +91,7 @@ afterborn adopt --snapshot ../pristine --dry-run
 
 ## add
 
-Add a source with its own update policy. See `afterborn guide layers`.
+Add a source with its own update policy.
 
 ```text
 afterborn add SOURCE --as ID
@@ -130,7 +128,7 @@ afterborn add ../ci --as ci --dry-run
 
 ## remove
 
-Detach a source and keep its files by default. See `afterborn guide layers`.
+Detach a source and keep its files by default.
 
 ```text
 afterborn remove ID
@@ -149,7 +147,7 @@ afterborn remove ci --dry-run
 
 ## list
 
-List sources and their accepted revisions. See `afterborn guide layers`.
+List sources and their accepted revisions.
 
 ```text
 afterborn list
@@ -161,7 +159,7 @@ afterborn list --json
 
 ## explain
 
-Show who owns a file and what changed locally. See `afterborn guide ownership`.
+Show who owns a file and what changed locally.
 
 ```text
 afterborn explain PATH
@@ -173,7 +171,7 @@ afterborn explain README.md
 
 ## status
 
-Check pending work and recovery options. See `afterborn guide recovery`.
+Check pending work and recovery options.
 
 ```text
 afterborn status
@@ -185,7 +183,7 @@ afterborn status --agent
 
 ## outdated
 
-Find newer source revisions. See `afterborn guide sources`.
+Find newer source revisions.
 
 ```text
 afterborn outdated
@@ -203,7 +201,7 @@ afterborn outdated --fail-on-update --agent
 
 ## plan
 
-Preview changes and conflicts. See `afterborn guide update`.
+Preview changes and conflicts.
 
 ```text
 afterborn plan
@@ -229,7 +227,7 @@ afterborn plan --offline --agent
 
 ## diff
 
-Show the project patch or the upstream changes. See `afterborn guide update`.
+Show the project patch or the upstream changes.
 
 ```text
 afterborn diff
@@ -253,7 +251,7 @@ afterborn diff --upstream --plan ../review.json
 
 ## update
 
-Apply a reviewed plan or resolve an update. See `afterborn guide update`.
+Apply a reviewed plan or resolve an update.
 
 ```text
 afterborn update
@@ -285,7 +283,7 @@ afterborn update --abort
 
 ## check
 
-Verify the accepted project baseline. See `afterborn guide sources`.
+Verify the accepted project baseline.
 
 ```text
 afterborn check
@@ -302,7 +300,7 @@ afterborn check --frozen
 
 ## propose
 
-Prepare a local review branch for CI. See `afterborn guide proposals`.
+Put an update on a local branch for review.
 
 ```text
 afterborn propose
@@ -320,13 +318,14 @@ afterborn propose
 | `--offline` | Use local sources and cached revisions only |
 
 ```sh
+afterborn propose --yes
 afterborn propose --dry-run --save ../review.json
 afterborn propose --plan ../review.json --yes
 ```
 
 ## export
 
-Save one upstream file outside the project. See `afterborn guide ownership`.
+Save one upstream file outside the project.
 
 ```text
 afterborn export PATH --plan FILE --output FILE
@@ -344,7 +343,7 @@ afterborn export README.md --plan ../review.json --output ../incoming.md
 
 ## search
 
-Find repositories or catalog entries. See `afterborn guide discovery`.
+Find repositories or catalog entries.
 
 ```text
 afterborn search QUERY
@@ -369,7 +368,7 @@ afterborn search app --registry team.toml
 
 ## registry
 
-Show entries in a local catalog. See `afterborn guide registry`.
+Show entries in a local catalog.
 
 ```text
 afterborn registry list
@@ -386,7 +385,7 @@ afterborn registry list --registry team.toml
 
 ## cache
 
-Inspect storage and prune obsolete Git copies. See `afterborn guide cache`.
+Inspect storage and prune obsolete Git copies.
 
 ```text
 afterborn cache <info|prune>
@@ -404,7 +403,7 @@ afterborn cache prune --dry-run
 
 ## template
 
-Inspect a template or run its declared cases. See `afterborn guide templates`.
+Inspect a template or run its declared cases.
 
 ```text
 afterborn template <inspect|test> SOURCE
@@ -427,7 +426,7 @@ afterborn template test ./starter
 
 ## task
 
-Review or run an approved template task. See `afterborn guide tasks`.
+Review or run an approved template task.
 
 ```text
 afterborn task <prepare|restore|run|status|acknowledge>
@@ -468,7 +467,7 @@ afterborn task restore --dry-run
 
 ## mcp
 
-Start the workspace MCP server over stdio. See `afterborn guide mcp`.
+Start the workspace MCP server over stdio.
 
 ```text
 afterborn mcp [--root DIR]
@@ -479,6 +478,7 @@ afterborn mcp [--root DIR]
 | `--root DIR` | Bind this session to a single project |
 | `--allow-source DIR` | Permit this exact local source directory (repeatable) |
 | `--allow-remote` | Permit network reads of accepted sources in this session |
+| `--allow-apply` | Let the agent commit a plan that it made in this session |
 | `--approve-plan FILE` | Grant access to one host-reviewed plan file |
 | `--allow-conflicts` | Allow Git to leave conflicts for manual resolution |
 | `--approve-continue OPERATION` | Grant this session the staged resolution |
@@ -486,11 +486,12 @@ afterborn mcp [--root DIR]
 
 ```sh
 afterborn mcp --root ./orders --allow-source ./starter
+afterborn mcp --allow-remote --allow-apply
 ```
 
 ## guide
 
-Read or search the offline manual. See `afterborn guide overview`.
+Read or search the offline manual.
 
 ```text
 afterborn guide [TOPIC]
@@ -504,7 +505,7 @@ afterborn guide agents --agent
 
 ## doctor
 
-Check Git and system capabilities. See `afterborn guide sources`.
+Check Git and system capabilities.
 
 ```text
 afterborn doctor
@@ -514,9 +515,49 @@ afterborn doctor
 afterborn doctor --agent
 ```
 
+## upgrade
+
+Upgrade the Afterborn CLI using its original installer.
+
+```text
+afterborn upgrade
+```
+
+| Option | Purpose |
+| --- | --- |
+| `--check` | Compare the native CLI with the latest stable release without installing it |
+| `--dry-run` | Preview effects without applying changes |
+| `--yes` | Confirm this command without an interactive prompt |
+| `--version X.Y.Z` | Select an exact native release, including an earlier version |
+| `--from DIR` | Read the native archive and SHA256SUMS.txt from a trusted local directory |
+
+```sh
+afterborn upgrade --dry-run
+afterborn upgrade
+afterborn upgrade --from ./downloads --yes
+```
+
+## uninstall
+
+Remove the CLI and keep projects and caches.
+
+```text
+afterborn uninstall
+```
+
+| Option | Purpose |
+| --- | --- |
+| `--dry-run` | Preview effects without applying changes |
+| `--yes` | Confirm this command without an interactive prompt |
+
+```sh
+afterborn uninstall --dry-run
+afterborn uninstall
+```
+
 ## version
 
-Print the installed version. See `afterborn guide json`.
+Print the installed version.
 
 ```text
 afterborn version
@@ -528,7 +569,7 @@ afterborn version --json
 
 ## help
 
-See examples and option descriptions. See `afterborn guide agents`.
+See examples and option descriptions.
 
 ```text
 afterborn help [COMMAND]

@@ -1,4 +1,13 @@
 @import "./tokens.css";
+@import "./motion.css";
+@font-face {
+  font-family: Newsreader;
+  font-weight: 200 800;
+  font-style: italic;
+  font-display: swap;
+  src: url("@fontsource-variable/newsreader/files/newsreader-latin-standard-italic.woff2")
+    format("woff2");
+}
 * {
   box-sizing: border-box;
 }
@@ -23,14 +32,7 @@ body {
   container: front / inline-size;
   color: var(--text);
   font: 400 1.145rem/1.56 var(--body);
-  background:
-    radial-gradient(
-        ellipse 54% min(54vw, 50rem) at 78% min(34vw, 31rem),
-        #28141494,
-        transparent 85%
-      )
-      no-repeat,
-    var(--night);
+  background: var(--night);
 }
 a {
   color: var(--amber);
@@ -82,10 +84,19 @@ h2,
 h3 {
   font-family: var(--display);
   color: var(--ink);
-  font-weight: 465;
+  font-weight: 500;
   letter-spacing: -0.025em;
   text-wrap: balance;
   line-height: 1.03;
+}
+h1 {
+  font-weight: 555;
+  letter-spacing: -0.035em;
+}
+h1 em,
+h2 em {
+  color: var(--ruby);
+  font-weight: 455;
 }
 h2 {
   font-size: clamp(2.45rem, 1.55rem + 2.8vw, 4rem);
@@ -137,8 +148,8 @@ p {
   text-decoration: none;
 }
 .primary {
-  background: var(--ink);
-  color: var(--night);
+  background: var(--ruby);
+  color: #180606;
 }
 .quiet {
   background: var(--surface);
@@ -175,7 +186,7 @@ p {
     color: var(--ink);
   }
   .primary:hover {
-    background: #f1bf93;
+    background: #ff7b6c;
     color: var(--night);
   }
   .quiet:hover {
@@ -185,7 +196,7 @@ p {
     text-decoration-color: currentColor;
   }
   .top nav a:hover {
-    color: var(--amber);
+    color: var(--rose);
   }
 }
 .story {
@@ -201,15 +212,57 @@ p {
 .story p {
   font-size: clamp(1.1rem, 1rem + 0.29vw, 1.28rem);
 }
-.story p a {
-  display: inline-block;
-}
 .story :is(p, h2) + a {
   display: inline-flex;
   margin-top: 1.3rem;
 }
 .tinted {
-  background: #141014;
+  background: #140f0f;
+}
+/* A two-way switch: the line slides to the selected label and both views share one place. */
+.switch label:last-of-type {
+  position: relative;
+}
+.switch label:last-of-type::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: var(--line, var(--ruby));
+  transition: transform var(--move) var(--ease-in-out);
+}
+.switch:has(input:first-of-type:checked) label:last-of-type::after {
+  transform: translateX(-100%);
+}
+.switch label {
+  transition: color var(--fade) ease;
+}
+.switch :is(.now, .preview) {
+  transition:
+    opacity var(--fade) ease,
+    visibility var(--fade);
+}
+.switch:has(input:first-of-type:checked) .preview,
+.switch:has(input:last-of-type:checked) .now {
+  opacity: 0;
+  visibility: hidden;
+}
+@supports (animation-timeline: view()) and (animation-range: entry) {
+  @media (prefers-reduced-motion: no-preference) {
+    .reveal,
+    .story > :is(div, fieldset),
+    .starters > div {
+      animation: reveal linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry min(45%, 16rem);
+    }
+    @keyframes reveal {
+      from {
+        opacity: 0;
+        translate: 0 1.6rem;
+      }
+    }
+  }
 }
 .footer {
   display: flex;
@@ -243,9 +296,6 @@ p {
   }
   .footer nav {
     justify-content: center;
-  }
-  body {
-    background-position: center top;
   }
 }
 @container front (width < 20rem) {

@@ -1,0 +1,54 @@
+/* A page has one speed for fades and one for movement. The keyboard and reduced motion turn movement off. */
+:root {
+  --fade: 160ms;
+  --move: 0s;
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+}
+:root[data-input="keyboard"] {
+  --fade: 0s;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-input="keyboard"]) {
+    --move: 260ms;
+    scroll-behavior: smooth;
+  }
+}
+
+::view-transition {
+  background: var(--night);
+}
+::view-transition-old(root) {
+  animation: page-out 120ms ease both;
+}
+::view-transition-new(root) {
+  animation: page-in 280ms var(--ease-out) 60ms both;
+}
+@keyframes page-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes page-in {
+  from {
+    opacity: 0;
+    translate: 0 0.6rem;
+  }
+}
+:is(.top, .header) .brand {
+  view-transition-name: brand;
+}
+
+details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  overflow-clip-margin: 0.5rem;
+  contain: layout;
+  transition:
+    block-size var(--move) var(--ease-out),
+    opacity var(--fade) ease,
+    content-visibility var(--move) allow-discrete;
+}
+details:not([open])::details-content {
+  block-size: 0;
+  opacity: 0;
+}

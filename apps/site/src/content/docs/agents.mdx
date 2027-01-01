@@ -1,0 +1,159 @@
+---
+title: Set up your coding agent
+description: Connect Claude Code, Codex, Pi, Cursor and other agents to Afterborn so that they can check and explain template updates.
+sidebar:
+  label: Coding agents
+---
+
+import { TabItem, Tabs } from "@astrojs/starlight/components";
+
+Afterborn has a local MCP server. Your agent can use it to find an update, show the changes and explain conflicts. It cannot change your project unless you allow it.
+
+## Connect your agent
+
+Open a terminal in your project folder, then follow the steps for your agent.
+
+<Tabs syncKey="agent">
+<TabItem label="Claude Code">
+
+```sh
+claude mcp add afterborn -- afterborn mcp --allow-remote
+```
+
+To share the server with your team, add `--scope project` before the name. To check it, enter `/mcp` in Claude Code.
+
+</TabItem>
+<TabItem label="Codex">
+
+```sh
+codex mcp add afterborn -- afterborn mcp --allow-remote
+```
+
+Start Codex in your project folder. To check the server, run `codex mcp list`.
+
+</TabItem>
+<TabItem label="Pi">
+
+```sh
+pi mcp add afterborn -- afterborn mcp --allow-remote
+```
+
+To save the server for this project only, add `-l` before the name. To check it, run `pi mcp list`.
+
+</TabItem>
+<TabItem label="OpenCode">
+
+```sh
+opencode mcp add afterborn -- afterborn mcp --allow-remote
+```
+
+To check the server, run `opencode mcp list`.
+
+</TabItem>
+<TabItem label="Cursor">
+
+```json
+{
+  "mcpServers": {
+    "afterborn": {
+      "type": "stdio",
+      "command": "afterborn",
+      "args": ["mcp", "--allow-remote", "--root", "${workspaceFolder}"]
+    }
+  }
+}
+```
+
+Save this as `.cursor/mcp.json` in your project.
+
+</TabItem>
+<TabItem label="VS Code">
+
+```json
+{
+  "servers": {
+    "afterborn": {
+      "type": "stdio",
+      "command": "afterborn",
+      "args": ["mcp", "--allow-remote", "--root", "${workspaceFolder}"]
+    }
+  }
+}
+```
+
+Save this as `.vscode/mcp.json` in your project.
+
+</TabItem>
+<TabItem label="Gemini CLI">
+
+```json
+{
+  "mcpServers": {
+    "afterborn": {
+      "command": "afterborn",
+      "args": ["mcp", "--allow-remote"]
+    }
+  }
+}
+```
+
+Add this to `.gemini/settings.json` in your project.
+
+</TabItem>
+<TabItem label="Zed">
+
+```json
+{
+  "context_servers": {
+    "afterborn": {
+      "command": "afterborn",
+      "args": ["mcp", "--allow-remote", "--root", "/path/to/project"]
+    }
+  }
+}
+```
+
+Add this to your Zed settings file. Use the full path to your project.
+
+</TabItem>
+<TabItem label="Other">
+
+```json
+{
+  "mcpServers": {
+    "afterborn": {
+      "command": "afterborn",
+      "args": ["mcp", "--allow-remote", "--root", "/path/to/project"]
+    }
+  }
+}
+```
+
+Most agents accept this configuration. Use the full path to your project. If your agent has no MCP support but can run commands, tell it to run `afterborn guide agents` first.
+
+</TabItem>
+</Tabs>
+
+`--allow-remote` lets the server look for new versions of your templates. If your template is a local folder, also add `--allow-source` with its path.
+
+## Ask for an update
+
+> Is there a template update for this project? Show me what would change and explain any conflicts.
+
+If you agree with the result, apply it yourself.
+
+```sh
+afterborn update
+```
+
+Afterborn shows the changes again and asks before it writes.
+
+## Let the agent apply an update
+
+Add `--allow-apply` after `--allow-remote`. The agent then gets the tool `apply_plan`. It can apply only a plan that it made in the same session, and each plan works once. It stops if there is a conflict. The update is one local commit, and Afterborn never pushes it.
+
+Most agents ask you before they use this tool. Do not turn that question off. Afterborn cannot see if you read the plan, so your answer is the approval. To see all options, read [MCP permissions](./mcp.md#permissions).
+
+## Give the agent these docs
+
+Each page of this site is also in plain text for language models. Start with [llms.txt](/llms.txt).

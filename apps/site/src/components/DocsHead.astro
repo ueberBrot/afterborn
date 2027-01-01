@@ -1,9 +1,11 @@
 ---
-import Fonts from "./Fonts.astro";
+import Head from "./Head.astro";
 ---
 
-<Fonts />
+<Head />
 <script>
+  import "../motion.ts";
+
   const search = document.querySelector("#starlight__search");
 
   if (search) {

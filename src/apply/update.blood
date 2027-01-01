@@ -141,7 +141,9 @@ pub fn recover_project(p: Project, q: Request, approval: str = "") -> Reply need
     resolve(p, ws, op, approval, q.value("--review"))?
 }
 
-priv fn start_update(p: Project, ws: Workspace, repo: str, preview: Preview)
+pub const WITHOUT_HOOKS: str = "--without-hooks"
+
+priv fn start_update(p: Project, ws: Workspace, repo: str, preview: Preview, hooks: bool)
     -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {
     let plan = preview.plan.clone()
     let op = Pending { format: 2, id: plan.plan_id.clone(), branch: ws.branch.clone(), before: p.head.clone(), change: preview.change.clone(),
@@ -156,7 +158,10 @@ priv fn start_update(p: Project, ws: Workspace, repo: str, preview: Preview)
     check_workspace(p, ws)?
     check_prune(p, preview.policy)?
     check_collisions(p, preview.files)?
-    let applied = run_git(p.root, ["-c", "user.useConfigOnly=true", "-c", "rerere.enabled=false", "cherry-pick", "--no-edit", op.change.clone()])?
+    let pick: Vec<str> = ["-c", "user.useConfigOnly=true", "-c", "rerere.enabled=false"]
+    if !hooks { pick.push("-c"); pick.push("core.hooksPath=/dev/null") }
+    for arg in ["cherry-pick", "--no-edit", op.change.clone()] { pick.push(arg.clone()) }
+    let applied = run_git(p.root, move pick)?
     if applied.status == 0 {
         if !plan.conflicts.is_empty() { fail recover_needed() }
         return finish(p, ws, op)?
@@ -196,14 +201,19 @@ pub fn apply_plan(q: Request, p: Project, ws: Workspace, repo: str, preview: Pre
     if !preview.plan.changed {
         return Reply { text: "Already up to date.", data: "{\"changed\":false,\"planId\":${quote(preview.plan.plan_id)},\"after\":${quote(p.head)}}" }
     }
-    if !preview.plan.conflicts.is_empty() && !q.has("--allow-conflicts") { return preview.reply() }
+    let conflicting = !preview.plan.conflicts.is_empty() && !q.has("--allow-conflicts")
+    if conflicting && (q.command != "update" || q.has("--yes") || !q.interactive()) { return preview.reply() }
     if !q.has("--plan") {
         for revision in preview.plan.revisions {
             if revision.review { fail problem(5, "REVISION_REVIEW", "The renderer, tag, history or version requires review. Save and inspect a new plan before applying.") }
         }
+    }
+    if conflicting || !q.has("--plan") {
         let summary = preview.plan.summary(preview.effects)
         for note in rule_warnings(preview.plan.sources) { summary.push("\n  warning  ${note.message}") }
-        confirm(q, summary)?
+        for note in hook_warnings(p, preview.files)? { summary.push("\n  warning  ${note.message}") }
+        if conflicting { ask(summary, "Start the update and resolve the conflicts yourself?")? }
+        else { confirm(q, summary)? }
     }
     let .Some(guard) = std.sys.Fs.try_lock_path("${ws.common}/afterborn.writer")? else { fail busy() }
     defer guard.release()
@@ -212,7 +222,7 @@ pub fn apply_plan(q: Request, p: Project, ws: Workspace, repo: str, preview: Pre
     check_collisions(p, preview.files)?
     check_identity(p.root)?
     retain_review(p, ws, repo, preview)?
-    start_update(p, ws, repo, preview) catch {
+    start_update(p, ws, repo, preview, !q.has(WITHOUT_HOOKS)) catch {
         err => {
             if optional_stat(ws.journal())?.is_some() { fail recover_needed() }
             fail err

@@ -1,5 +1,5 @@
 ---
-import { docs } from "../links.ts";
+import { source } from "../links.ts";
 
 const timings = [
   { operation: "init", files: 1000, median: 569, p95: 1138 },
@@ -17,11 +17,10 @@ const seconds = (value: number) =>
 
 <section class="wrap timings" id="benchmarks" aria-labelledby="bench-title">
   <header>
-    <h2 id="bench-title">From 1,000 files to 10,000</h2>
+    <h2 id="bench-title">How long does an update check take?</h2>
     <p>
-      We timed two commands on local repositories. The first, <code>init</code>,
-      creates a project and its first commit. The second, <code>plan</code>,
-      checks a project whose template hasn’t changed.
+      About two seconds for a project with 10,000 files. <code>init</code>{" "}
+      creates a project and <code>plan</code> checks it for changes.
     </p>
   </header>
   <table>
@@ -76,11 +75,11 @@ const seconds = (value: number) =>
   </table>
   <footer>
     <p>
-      Each row covers 60 runs on an Apple M1 Max. The median marks the halfway
-      point. 95% of runs finished within the P95 time.
+      60 runs for each row on an Apple M1 Max, with local files. Half of the
+      runs were faster than the median. 95% were faster than P95.
     </p>
-    <a class="line-link" href={docs("benchmarks")}>
-      Run these benchmarks
+    <a class="line-link" href={source("test/bench/run.ts")}>
+      See the benchmark code
     </a>
   </footer>
 </section>
@@ -168,6 +167,22 @@ const seconds = (value: number) =>
   .plot span {
     height: 0.5rem;
     background: currentColor;
+  }
+  @supports (animation-timeline: view()) and (animation-range: entry) {
+    @media (prefers-reduced-motion: no-preference) {
+      .plot div {
+        transform-origin: left;
+        animation: grow linear both;
+        animation-timeline: view();
+        animation-range: entry 0% cover 32%;
+      }
+      @keyframes grow {
+        from {
+          transform: scaleX(0.04);
+          opacity: 0;
+        }
+      }
+    }
   }
   footer {
     display: flex;

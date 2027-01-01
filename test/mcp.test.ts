@@ -9,6 +9,7 @@ import path from "node:path";
 
 import { parseJSONRPCMessage } from "@modelcontextprotocol/client";
 import { expect } from "vite-plus/test";
+import { z } from "zod";
 
 import { AFTERBORN } from "./support/build-afterborn.ts";
 import { connectMcp } from "./support/mcp.ts";
@@ -242,7 +243,7 @@ test("tool input cannot grant file access, alter workspace scope or approve its 
     diagnostics: [
       {
         code: "MCP_SCOPE",
-        fix: "Ask the host to review the workspace and start a session with the required exact grant.",
+        fix: "Ask the user to restart the MCP server. A local template needs --allow-source FOLDER. A template on a Git server needs --allow-remote.",
         projectState: "unchanged",
       },
     ],
@@ -346,6 +347,162 @@ test("a host approval authorizes one exact plan, with stale and mismatched attem
   expect(world.git(dst, "rev-parse", "HEAD")).toBe(head);
 });
 
+const abortAfter = async (marker: string, cancel: AbortController) => {
+  await expect.poll(() => existsSync(marker), { timeout: 20_000 }).toBeTruthy();
+
+  cancel.abort();
+};
+
+const planIn = async (client: Awaited<ReturnType<typeof connectMcp>>) => {
+  const result = await client.callTool({ name: "plan" });
+
+  const { exitCode, result: plan } = z
+    .object({ exitCode: z.int(), result: z.object({ planId: z.string() }) })
+    .parse(result.structuredContent);
+
+  parseReply(JSON.stringify(result.structuredContent), exitCode, "plan");
+
+  return { name: "apply_plan", arguments: { planId: plan.planId } };
+};
+
+test("--allow-apply commits a plan of this session once and without project hooks", async ({
+  world,
+}) => {
+  const { connect, src, dst, file, plan } = fixture(world);
+  const { git, home } = world;
+  const ran = path.join(home, "hook-ran");
+  git(dst, "config", "core.hooksPath", home);
+  writeFileSync(path.join(home, "post-commit"), `#!/bin/sh\ntouch "${ran}"\n`, {
+    mode: 0o700,
+  });
+  const client = await connect("--allow-source", src, "--allow-apply");
+  const listing = await client.listTools();
+
+  expect(listing.tools.at(-1)).toMatchObject({
+    name: "apply_plan",
+    annotations: { destructiveHint: true, readOnlyHint: false },
+  });
+
+  const outside = {
+    name: "apply_plan",
+    arguments: { planId: plan().result.planId },
+  };
+
+  const message: unknown = expect.stringContaining("no unused plan");
+
+  await expect(client.callTool(outside)).rejects.toMatchObject({
+    code: -32_001,
+    message,
+  });
+  expect(readFileSync(file, "utf-8")).toBe("first");
+
+  const request = await planIn(client);
+  const done = await client.callTool(request);
+
+  expect(done.structuredContent).toMatchObject({
+    command: "update",
+    status: "ok",
+    result: { changed: true },
+  });
+  expect(readFileSync(file, "utf-8")).toBe("second");
+  expect(existsSync(ran)).toBeFalsy();
+  expect(git(dst, "status", "--porcelain")).toBe("");
+
+  await expect(client.callTool(request)).rejects.toMatchObject({
+    code: -32_001,
+  });
+});
+
+test("--allow-apply refuses changed projects, conflicts and revisions that need a review", async ({
+  world,
+}) => {
+  const { connect, src, dst, file, first } = fixture(world);
+  const { git } = world;
+  const client = await connect("--allow-source", src, "--allow-apply");
+  const stale = await planIn(client);
+  writeFileSync(file, "local");
+  git(dst, "commit", "-am", "local");
+  const before = git(dst, "rev-parse", "HEAD");
+
+  const refusal = async (request: typeof stale) => {
+    const result = await client.callTool(request);
+
+    expect(result.isError).toBeTruthy();
+    expect(git(dst, "rev-parse", "HEAD")).toBe(before);
+    expect(git(dst, "status", "--porcelain")).toBe("");
+
+    return result.structuredContent;
+  };
+
+  await expect(refusal(stale)).resolves.toMatchObject({
+    diagnostics: [{ code: "STALE_PLAN" }],
+  });
+  await expect(refusal(await planIn(client))).resolves.toMatchObject({
+    diagnostics: [
+      {
+        code: "CONFLICTS_PREDICTED",
+        message: "This update conflicts with your edits in config.",
+      },
+    ],
+  });
+
+  git(src, "reset", "--hard", first);
+  git(src, "commit", "--amend", "-m", "rewritten");
+
+  await expect(refusal(await planIn(client))).resolves.toMatchObject({
+    diagnostics: [{ code: "REVISION_REVIEW" }],
+  });
+});
+
+test("a cancelled apply_plan call still finishes its commit", async ({
+  world,
+}) => {
+  const { connect, src, dst, file } = fixture(world);
+  const { git, home } = world;
+  const marker = path.join(home, "picking");
+  world.interceptGit(`case " $* " in
+*" cherry-pick "*) touch "$HOME/picking"; sleep 1 ;;
+esac`);
+  const client = await connect("--allow-source", src, "--allow-apply");
+  const request = await planIn(client);
+  const cancel = new AbortController();
+  const result = client.callTool(request, { signal: cancel.signal });
+
+  await Promise.all([
+    abortAfter(marker, cancel),
+    expect(result).rejects.toThrow(Error),
+  ]);
+  const status = await client.callTool({ name: "status" });
+
+  expect(status.structuredContent).toMatchObject({
+    result: { dirty: false, pending: false },
+  });
+  expect(readFileSync(file, "utf-8")).toBe("second");
+  expect(git(dst, "status", "--porcelain")).toBe("");
+});
+
+test("a session outside a project starts and explains each failed call", async ({
+  world,
+}) => {
+  const client = await connectMcp(world, world.home, ["--allow-remote"]);
+  const status = await client.callTool({ name: "status" });
+
+  expect(status.structuredContent).toMatchObject({
+    diagnostics: [{ code: "NOT_A_PROJECT" }],
+  });
+
+  const mixed = world.cli(
+    world.root,
+    "mcp",
+    "--allow-apply",
+    "--approve-abort",
+    "0".repeat(40)
+  );
+
+  expect(mixed.status).toBe(2);
+  expect(mixed.stderr).toContain("only one of --allow-apply");
+});
+
 test("an approval for staged conflict resolution expires if the user edits it again", async ({
   world,
 }) => {
@@ -444,15 +601,10 @@ fi`);
       { signal: cancel.signal, timeout: 30_000 }
     );
 
-    const interrupt = async () => {
-      await expect
-        .poll(() => existsSync(marker), { timeout: 20_000 })
-        .toBeTruthy();
-
-      cancel.abort();
-    };
-
-    await Promise.all([interrupt(), expect(result).rejects.toThrow(Error)]);
+    await Promise.all([
+      abortAfter(marker, cancel),
+      expect(result).rejects.toThrow(Error),
+    ]);
     const status = await client.callTool({ name: "status" }, { timeout: 4000 });
 
     expect(status.structuredContent).toMatchObject({
