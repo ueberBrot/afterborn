@@ -1,0 +1,92 @@
+---
+title: Get updates as pull requests
+description: Let GitHub Actions or GitLab CI open a pull request when a template of your project has a new version.
+sidebar:
+  label: GitHub and GitLab
+---
+
+import { TabItem, Tabs } from "@astrojs/starlight/components";
+
+A scheduled job can look for new template versions and open one pull request with the changes. You review it and run your tests as usual. If a newer version comes out, the job updates the same pull request.
+
+Replace `vX.Y.Z` with the newest version from the [releases page](https://github.com/ueberBrot/afterborn/releases).
+
+<Tabs syncKey="forge">
+<TabItem label="GitHub Actions">
+
+```yaml
+name: Template updates
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ueberBrot/afterborn@vX.Y.Z
+```
+
+1. Save this as `.github/workflows/template-updates.yml` on your default branch.
+2. Open the settings of the repository, then Actions and General. Select "Allow GitHub Actions to create and approve pull requests".
+3. To try it now, open the Actions tab and run the workflow.
+
+</TabItem>
+<TabItem label="GitLab CI">
+
+```yaml
+include:
+  - remote: https://raw.githubusercontent.com/ueberBrot/afterborn/vX.Y.Z/ci/gitlab.yml
+```
+
+1. Create a [project access token](https://docs.gitlab.com/user/project/settings/project_access_tokens/) with the role Developer and the scope `write_repository`. A personal access token works too.
+2. Save it as the masked CI/CD variable `AFTERBORN_TOKEN`.
+3. Add these lines to `.gitlab-ci.yml` on your default branch.
+4. Add a pipeline schedule, for example once a week.
+
+The job uses the stage `test`. If your GitLab cannot reach GitHub, download the [job](../../../../../ci/gitlab.yml) and the [script](../../../../../ci/update.sh), and change the addresses in the job.
+
+</TabItem>
+</Tabs>
+
+## What the job does
+
+- It changes only the branch `afterborn/update`. Your default branch stays as it is.
+- If somebody adds commits to that branch, the job leaves it alone. Merge or delete the branch to get the next update.
+- If you close the pull request, that update stays closed. The next template version opens a new one on GitHub.
+- If you and the template changed the same lines, the job fails and names the files. Run `afterborn update` on your computer to [resolve the conflict](./conflicts.md).
+
+## Use your own token on GitHub
+
+The default token of a workflow is enough for most projects. Pass your own token in these cases:
+
+- The template is in another private repository.
+- The template changes files in `.github/workflows`.
+- The pull request must start your other workflows. GitHub does not start them for a pull request that a workflow opened.
+
+```yaml
+- uses: ueberBrot/afterborn@vX.Y.Z
+  with:
+    token: ${{ secrets.AFTERBORN_TOKEN }}
+```
+
+A fine-grained token needs write access to contents, pull requests and workflows of the project, and read access to the template.
+
+To update only some templates, set `sources` in the action or the variable `AFTERBORN_SOURCES` in GitLab. Use their IDs with spaces between them.
+
+## Use another CI service
+
+These commands work in any job.
+
+```sh
+afterborn outdated --fail-on-update
+afterborn check --frozen
+afterborn propose --yes
+```
+
+- `outdated --fail-on-update` stops with exit code 3 when an update is available.
+- `check --frozen` works offline. It fails if someone changed `afterborn.toml` without an update or edited the lock file.
+- `propose --yes` creates a local branch with one commit. It never pushes. Your job does that.

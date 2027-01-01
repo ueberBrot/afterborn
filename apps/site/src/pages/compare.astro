@@ -1,0 +1,217 @@
+---
+import Command from "../components/Command.astro";
+import Matrix from "../components/Matrix.astro";
+import Moth from "../components/Moth.astro";
+import Page from "../components/Page.astro";
+import { docs, home } from "../links.ts";
+import { diffs, next } from "../story.json";
+
+const views = [
+  {
+    name: "now",
+    title: "Your project",
+    changes: diffs.project,
+    command: "afterborn diff",
+    result: "You already use the new name, so only the version changes.",
+  },
+  {
+    name: "preview",
+    title: "The template",
+    changes: diffs.template,
+    command: "afterborn diff --upstream",
+    result: "The template changes the name and the version.",
+  },
+];
+---
+
+<Page
+  title="Afterborn, Copier, Cookiecutter and Cruft compared"
+  description="See which features Afterborn, Copier, Cookiecutter and Cruft have. Compare template updates, conflict previews, coding agents and supported systems."
+>
+  <section class="wrap intro">
+    <div>
+      <h1>
+        What happens <em>after the first copy?</em>
+      </h1>
+      <p>
+        Every template tool can create a project. Compare what each one does
+        when the template changes.
+      </p>
+      <a class="primary" href="#features">
+        Compare features
+      </a>
+      <a class="line-link" href={`${home}#install`}>
+        Install Afterborn
+      </a>
+    </div>
+    <Moth eager />
+  </section>
+  <Matrix />
+  <div class="tinted">
+    <section class="wrap story" id="review">
+      <div>
+        <h2>
+          See the result, <em>not only the patch.</em>
+        </h2>
+        <p>
+          You renamed your service to <code>{next.name}</code>. A patch from the
+          template cannot know that. Afterborn merges first, then shows what
+          would change in your files.
+        </p>
+        <a class="line-link" href={docs("updates")}>
+          Preview an update
+        </a>
+      </div>
+      <fieldset class="switch">
+        <legend class="visually-hidden">
+          Which changes do you want to see?
+        </legend>
+        {views.map(({ name, title }, index) => (
+          <>
+            <input
+              type="radio"
+              name="diff"
+              id={`show-${name}`}
+              class="visually-hidden"
+              aria-describedby={`${name}-result`}
+              checked={index === 0}
+            />
+            <label for={`show-${name}`}>{title}</label>
+          </>
+        ))}
+        {views.map(({ name, title, changes, command, result }) => (
+          <div class={name}>
+            <figure>
+              <figcaption>Changed lines in service.conf</figcaption>
+              <pre><code>{changes.map((line) => (
+                <span class={line.startsWith("+") ? "add" : "remove"}>{line}</span>
+              ))}</code></pre>
+            </figure>
+            <p id={`${name}-result`}>{result}</p>
+            <Command text={command} label={`Copy the diff command: ${title}`} />
+          </div>
+        ))}
+      </fieldset>
+    </section>
+  </div>
+  <section class="wrap story fit">
+    <div>
+      <h2>Bring your current template.</h2>
+      <p>
+        Afterborn reads many Copier and Cookiecutter templates as they are. This
+        command lists anything you need to change.
+      </p>
+      <a class="line-link" href={docs("compatibility")}>
+        Move to Afterborn
+      </a>
+    </div>
+    <Command
+      text="afterborn template inspect ./starter"
+      label="Copy the inspection command"
+    />
+  </section>
+</Page>
+
+<style>
+  .intro {
+    display: grid;
+    grid-template-columns: 1fr 0.9fr;
+    gap: clamp(1.4rem, 6vw, 6rem);
+    align-items: center;
+    padding-block: clamp(3rem, 6vw, 6rem);
+  }
+  h1 {
+    font-size: clamp(3rem, 6.5vw, 5.7rem);
+    line-height: 1;
+  }
+  .intro p {
+    margin-block: 1.6rem 0.8rem;
+    font-size: clamp(1.1rem, 1rem + 0.39vw, 1.35rem);
+    max-width: 43ch;
+  }
+  .intro .primary {
+    margin: 0.7rem 1.6rem 0 0;
+  }
+  fieldset {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    min-width: 0;
+    border: 0;
+    margin: 0;
+    padding: 0;
+  }
+  label {
+    color: var(--muted);
+    cursor: pointer;
+    padding-block: 0.75rem;
+    font-weight: 570;
+    text-align: center;
+    border-bottom: 1px solid var(--edge);
+  }
+  input:checked + label {
+    color: var(--ink);
+  }
+  input:focus-visible + label {
+    outline: 2px solid var(--amber);
+    outline-offset: -2px;
+  }
+  fieldset > div {
+    grid-area: 2/1/3/-1;
+    min-width: 0;
+  }
+  figure {
+    padding-block: 1rem;
+    background: var(--night);
+  }
+  figcaption {
+    padding: 0 1.2rem 1rem;
+    font-size: 1rem;
+    color: var(--muted);
+  }
+  pre {
+    min-height: 7.55em;
+    font-size: 1rem;
+  }
+  pre span {
+    display: block;
+    padding: 0 1.2rem;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+  .add {
+    background: #172319;
+    color: var(--sage);
+  }
+  .remove {
+    background: #321519;
+    color: var(--rose);
+  }
+  .story fieldset p {
+    font-size: 1.1rem;
+    margin-block: 1.15rem;
+    min-height: 3.1em;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    label:hover {
+      color: var(--rose);
+    }
+  }
+  @media (width < 50rem) {
+    .intro {
+      grid-template-columns: minmax(0, 1fr);
+      padding-top: 2rem;
+    }
+    h1 {
+      font-size: clamp(2.8rem, 11vw, 4.6rem);
+    }
+  }
+  @media (forced-colors: active) {
+    input:checked + label {
+      border-color: Highlight;
+      text-decoration: underline;
+    }
+    input:focus-visible + label {
+      outline-color: Highlight;
+    }
+  }
+</style>

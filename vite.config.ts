@@ -91,8 +91,8 @@ export default defineConfig({
       "site:examples": "node test/docs.ts",
       "site:verify": ["vp run site:examples", "vp run site:static"],
       "site:static": [
-        "AFTERBORN_BASE=/afterborn AFTERBORN_SITE_RELEASE=10.0.0 vp run site:build",
-        "AFTERBORN_BASE=/afterborn AFTERBORN_SITE_RELEASE=10.0.0 node scripts/site.ts",
+        "AFTERBORN_BASE=/afterborn vp run site:build",
+        "AFTERBORN_BASE=/afterborn node scripts/site.ts",
         "AFTERBORN_BASE=/ vp run site:build",
         "AFTERBORN_BASE=/ node scripts/site.ts",
       ],

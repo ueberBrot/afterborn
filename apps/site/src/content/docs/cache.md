@@ -1,69 +1,43 @@
 ---
-title: Work offline and recover a baseline
-description: Use verified Git copies, separate accounts on a shared host and restore missing inputs after a fresh clone.
+title: Work offline
+description: Preview updates without a network connection, manage the local cache and restore missing files.
 sidebar:
-  label: Offline use and recovery
+  label: Offline and cache
 ---
 
-Run a preview while you have access to the remote. You can then plan against the last verified copy while travelling.
+Afterborn keeps a copy of each remote template that you use. With `--offline`, it uses only these copies.
 
 ```sh
-afterborn plan
 afterborn plan --offline
-afterborn cache info
 ```
 
-An offline plan tells you about the revisions on this machine. It can't tell you whether the server has a newer commit. A [frozen check](./ci.md) examines the accepted state without refreshing the sources.
+An offline plan cannot tell you if the server has a newer version.
+
+## Manage the cache
+
+```sh
+afterborn cache info
+afterborn cache prune
+```
+
+`prune` deletes old copies and asks first. The versions that your projects use stay.
+
+The cache is in `~/Library/Caches/afterborn` on macOS and `~/.cache/afterborn` on Linux. To use another folder, set `AFTERBORN_CACHE_DIR` to a full path that only you can read.
 
 ## Separate accounts
 
-Set `AFTERBORN_GIT_CONTEXT` to a short, nonsecret name when two accounts use the same remote URL. This separates cached copies. Git still chooses your credentials.
+If two accounts use the same repository address, give each one a name. Afterborn then keeps separate copies.
 
 ```sh
 export AFTERBORN_GIT_CONTEXT=work
-afterborn plan
-afterborn plan --offline
 ```
-
-If you change the context, the first offline read can return `OFFLINE_MISS`. Fetch once with the intended account. Keep private caches out of shared CI artifacts.
-
-## Choose a cache location
-
-Afterborn uses the first available location in this list.
-
-1. `AFTERBORN_CACHE_DIR`, if you set it to an absolute path.
-2. `$XDG_CACHE_HOME/afterborn`, if `XDG_CACHE_HOME` is absolute.
-3. `$HOME/Library/Caches/afterborn` on macOS or `$HOME/.cache/afterborn` on Linux.
-
-Choose a directory outside your projects that only you can access.
-
-```sh
-export AFTERBORN_CACHE_DIR="$HOME/.afterborn-private"
-mkdir -p -m 700 "$AFTERBORN_CACHE_DIR"
-afterborn cache info
-```
-
-If you see `CACHE_ACCESS`, check the path, owner and permissions. For `CACHE_BUSY`, let the current refresh finish.
-
-## Reclaim space
-
-```sh
-afterborn cache prune --dry-run
-afterborn cache prune --yes
-```
-
-Review the byte counts first. Pruning removes old Git copies that newer copies have replaced. It leaves active reads, incomplete transfers, accepted baselines, reviews and task receipts alone. A reader that starts between these commands can change how much space you recover.
 
 ## Restore a fresh clone
 
-A baseline is the exact template output you last accepted, before your project edits. The committed lock identifies it. Afterborn first looks for the file contents in Git and in the local cache. If necessary, it can rebuild the baseline from the locked inputs.
+After you clone a project, Afterborn can need the template version from the lock file.
 
 ```sh
-afterborn list
-afterborn check --frozen
-afterborn plan
+afterborn check
 ```
 
-If the check reports `BASE_UNAVAILABLE`, restore the original local source or make the locked commit available to Git. An online plan can fetch a missing remote input. For a directory, you may need the original snapshot. A new export from today's branch can have different bytes.
-
-If a [task](./tasks.md) prepared the original files, `TASK_BASE_MISSING` asks you to review `afterborn task restore --dry-run`. Restore the exact approved output before planning a new revision. Keep the lock and your local work intact.
+If you see `BASE_UNAVAILABLE`, run `afterborn plan` with a network connection. For a local template, put the original files back in place. If you see `TASK_BASE_MISSING`, [restore the task output](./tasks.md#restore-a-task-output).

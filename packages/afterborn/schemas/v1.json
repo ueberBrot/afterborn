@@ -290,7 +290,7 @@
           "$ref": "#/$defs/__schema89"
         },
         {
-          "$ref": "#/$defs/__schema118"
+          "$ref": "#/$defs/__schema122"
         }
       ]
     },
@@ -740,7 +740,7 @@
           "$ref": "#/$defs/__schema90"
         },
         {
-          "$ref": "#/$defs/__schema107"
+          "$ref": "#/$defs/__schema111"
         }
       ]
     },
@@ -793,7 +793,7 @@
           "$ref": "#/$defs/__schema82"
         },
         {
-          "$ref": "#/$defs/__schema108"
+          "$ref": "#/$defs/__schema112"
         }
       ]
     },
@@ -846,7 +846,7 @@
           "$ref": "#/$defs/__schema83"
         },
         {
-          "$ref": "#/$defs/__schema117"
+          "$ref": "#/$defs/__schema121"
         }
       ]
     },
@@ -1150,6 +1150,56 @@
         }
       ]
     },
+    "uninstall": {
+      "$anchor": "uninstall",
+      "title": "afterborn uninstall",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "schemaVersion": {
+              "$ref": "#/$defs/__schema0"
+            },
+            "offline": {
+              "$ref": "#/$defs/__schema1"
+            },
+            "nextActions": {
+              "$ref": "#/$defs/__schema2"
+            },
+            "command": {
+              "type": "string",
+              "const": "uninstall"
+            },
+            "status": {
+              "$ref": "#/$defs/__schema7"
+            },
+            "exitCode": {
+              "$ref": "#/$defs/__schema8"
+            },
+            "diagnostics": {
+              "$ref": "#/$defs/__schema9"
+            },
+            "result": {
+              "$ref": "#/$defs/__schema11"
+            }
+          },
+          "required": [
+            "schemaVersion",
+            "offline",
+            "nextActions",
+            "command",
+            "status",
+            "exitCode",
+            "diagnostics",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/__schema105"
+        }
+      ]
+    },
     "update": {
       "$anchor": "update",
       "title": "afterborn update",
@@ -1199,13 +1249,63 @@
           "$ref": "#/$defs/__schema79"
         },
         {
-          "$ref": "#/$defs/__schema102"
-        },
-        {
           "$ref": "#/$defs/__schema106"
         },
         {
-          "$ref": "#/$defs/__schema119"
+          "$ref": "#/$defs/__schema110"
+        },
+        {
+          "$ref": "#/$defs/__schema123"
+        }
+      ]
+    },
+    "upgrade": {
+      "$anchor": "upgrade",
+      "title": "afterborn upgrade",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "schemaVersion": {
+              "$ref": "#/$defs/__schema0"
+            },
+            "offline": {
+              "$ref": "#/$defs/__schema1"
+            },
+            "nextActions": {
+              "$ref": "#/$defs/__schema2"
+            },
+            "command": {
+              "type": "string",
+              "const": "upgrade"
+            },
+            "status": {
+              "$ref": "#/$defs/__schema7"
+            },
+            "exitCode": {
+              "$ref": "#/$defs/__schema8"
+            },
+            "diagnostics": {
+              "$ref": "#/$defs/__schema9"
+            },
+            "result": {
+              "$ref": "#/$defs/__schema11"
+            }
+          },
+          "required": [
+            "schemaVersion",
+            "offline",
+            "nextActions",
+            "command",
+            "status",
+            "exitCode",
+            "diagnostics",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/__schema102"
         }
       ]
     },
@@ -1267,7 +1367,7 @@
           "$ref": "#/$defs/__schema80"
         },
         {
-          "$ref": "#/$defs/__schema111"
+          "$ref": "#/$defs/__schema115"
         }
       ]
     },
@@ -1383,29 +1483,35 @@
             },
             {
               "$ref": "#/$defs/__schema100"
+            },
+            {
+              "$ref": "#/$defs/__schema102"
+            },
+            {
+              "$ref": "#/$defs/__schema105"
             }
           ]
-        },
-        {
-          "$ref": "#/$defs/__schema102"
         },
         {
           "$ref": "#/$defs/__schema106"
         },
         {
-          "$ref": "#/$defs/__schema107"
+          "$ref": "#/$defs/__schema110"
         },
         {
-          "$ref": "#/$defs/__schema108"
+          "$ref": "#/$defs/__schema111"
         },
         {
-          "$ref": "#/$defs/__schema117"
+          "$ref": "#/$defs/__schema112"
         },
         {
-          "$ref": "#/$defs/__schema118"
+          "$ref": "#/$defs/__schema121"
         },
         {
-          "$ref": "#/$defs/__schema119"
+          "$ref": "#/$defs/__schema122"
+        },
+        {
+          "$ref": "#/$defs/__schema123"
         }
       ]
     },
@@ -1472,6 +1578,8 @@
         "doctor",
         "help",
         "guide",
+        "upgrade",
+        "uninstall",
         "mcp",
         "unknown"
       ]
@@ -4717,6 +4825,144 @@
           "$ref": "#/$defs/__schema2"
         },
         "status": {
+          "$ref": "#/$defs/__schema13"
+        },
+        "exitCode": {
+          "$ref": "#/$defs/__schema14"
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/__schema15"
+        },
+        "command": {
+          "type": "string",
+          "const": "upgrade"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "manager": {
+              "$ref": "#/$defs/__schema103"
+            },
+            "launcher": {
+              "$ref": "#/$defs/__schema104"
+            },
+            "path": {
+              "$ref": "#/$defs/__schema3"
+            },
+            "currentVersion": {
+              "$ref": "#/$defs/__schema3"
+            },
+            "argv": {
+              "$ref": "#/$defs/__schema5"
+            },
+            "targetVersion": {
+              "$ref": "#/$defs/__schema3"
+            },
+            "outcome": {
+              "type": "string",
+              "enum": ["preview", "available", "current", "upgraded"]
+            }
+          },
+          "required": ["manager", "path", "currentVersion", "argv", "outcome"],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "offline",
+        "nextActions",
+        "status",
+        "exitCode",
+        "diagnostics",
+        "command",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "__schema103": {
+      "type": "string",
+      "enum": ["native", "homebrew", "npm", "bun"]
+    },
+    "__schema104": {
+      "$ref": "#/$defs/__schema3"
+    },
+    "__schema105": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "offline": {
+          "$ref": "#/$defs/__schema1"
+        },
+        "nextActions": {
+          "$ref": "#/$defs/__schema2"
+        },
+        "status": {
+          "$ref": "#/$defs/__schema13"
+        },
+        "exitCode": {
+          "$ref": "#/$defs/__schema14"
+        },
+        "diagnostics": {
+          "$ref": "#/$defs/__schema15"
+        },
+        "command": {
+          "type": "string",
+          "const": "uninstall"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "manager": {
+              "$ref": "#/$defs/__schema103"
+            },
+            "launcher": {
+              "$ref": "#/$defs/__schema104"
+            },
+            "path": {
+              "$ref": "#/$defs/__schema3"
+            },
+            "currentVersion": {
+              "$ref": "#/$defs/__schema3"
+            },
+            "argv": {
+              "$ref": "#/$defs/__schema5"
+            },
+            "outcome": {
+              "type": "string",
+              "enum": ["preview", "uninstalled"]
+            }
+          },
+          "required": ["manager", "path", "currentVersion", "argv", "outcome"],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "offline",
+        "nextActions",
+        "status",
+        "exitCode",
+        "diagnostics",
+        "command",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "__schema106": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "$ref": "#/$defs/__schema0"
+        },
+        "offline": {
+          "$ref": "#/$defs/__schema1"
+        },
+        "nextActions": {
+          "$ref": "#/$defs/__schema2"
+        },
+        "status": {
           "type": "string",
           "const": "pending_conflict"
         },
@@ -4747,16 +4993,16 @@
               "$ref": "#/$defs/__schema31"
             },
             "conflicts": {
-              "$ref": "#/$defs/__schema103"
+              "$ref": "#/$defs/__schema107"
             },
             "owned": {
-              "$ref": "#/$defs/__schema104"
+              "$ref": "#/$defs/__schema108"
             },
             "before": {
               "$ref": "#/$defs/__schema31"
             },
             "stages": {
-              "$ref": "#/$defs/__schema105"
+              "$ref": "#/$defs/__schema109"
             }
           },
           "required": [
@@ -4784,19 +5030,19 @@
       ],
       "additionalProperties": false
     },
-    "__schema103": {
+    "__schema107": {
       "minItems": 1,
       "$ref": "#/$defs/__schema5"
     },
-    "__schema104": {
+    "__schema108": {
       "type": "boolean",
       "const": true
     },
-    "__schema105": {
+    "__schema109": {
       "minItems": 1,
       "$ref": "#/$defs/__schema75"
     },
-    "__schema106": {
+    "__schema110": {
       "type": "object",
       "properties": {
         "schemaVersion": {
@@ -4849,7 +5095,7 @@
       ],
       "additionalProperties": false
     },
-    "__schema107": {
+    "__schema111": {
       "type": "object",
       "properties": {
         "schemaVersion": {
@@ -4916,7 +5162,7 @@
       ],
       "additionalProperties": false
     },
-    "__schema108": {
+    "__schema112": {
       "type": "object",
       "properties": {
         "schemaVersion": {
@@ -4929,10 +5175,10 @@
           "$ref": "#/$defs/__schema2"
         },
         "status": {
-          "$ref": "#/$defs/__schema109"
+          "$ref": "#/$defs/__schema113"
         },
         "exitCode": {
-          "$ref": "#/$defs/__schema110"
+          "$ref": "#/$defs/__schema114"
         },
         "diagnostics": {
           "$ref": "#/$defs/__schema15"
@@ -4942,7 +5188,7 @@
           "const": "plan"
         },
         "result": {
-          "$ref": "#/$defs/__schema111"
+          "$ref": "#/$defs/__schema115"
         }
       },
       "required": [
@@ -4957,15 +5203,15 @@
       ],
       "additionalProperties": false
     },
-    "__schema109": {
+    "__schema113": {
       "type": "string",
       "const": "would_conflict"
     },
-    "__schema110": {
+    "__schema114": {
       "type": "number",
       "const": 4
     },
-    "__schema111": {
+    "__schema115": {
       "type": "object",
       "properties": {
         "schemaVersion": {
@@ -4999,10 +5245,10 @@
           "$ref": "#/$defs/__schema64"
         },
         "actions": {
-          "$ref": "#/$defs/__schema112"
+          "$ref": "#/$defs/__schema116"
         },
         "conflicts": {
-          "$ref": "#/$defs/__schema113"
+          "$ref": "#/$defs/__schema117"
         },
         "drift": {
           "$ref": "#/$defs/__schema69"
@@ -5014,10 +5260,10 @@
           "$ref": "#/$defs/__schema31"
         },
         "expectedTree": {
-          "$ref": "#/$defs/__schema114"
+          "$ref": "#/$defs/__schema118"
         },
         "changed": {
-          "$ref": "#/$defs/__schema115"
+          "$ref": "#/$defs/__schema119"
         },
         "gitVersion": {
           "$ref": "#/$defs/__schema3"
@@ -5029,7 +5275,7 @@
           "$ref": "#/$defs/__schema72"
         },
         "stages": {
-          "$ref": "#/$defs/__schema116"
+          "$ref": "#/$defs/__schema120"
         }
       },
       "required": [
@@ -5069,7 +5315,7 @@
         }
       ]
     },
-    "__schema112": {
+    "__schema116": {
       "type": "array",
       "items": {
         "$ref": "#/$defs/__schema66"
@@ -5083,23 +5329,23 @@
       },
       "$ref": "#/$defs/__schema67"
     },
-    "__schema113": {
+    "__schema117": {
       "minItems": 1,
       "$ref": "#/$defs/__schema5"
     },
-    "__schema114": {
+    "__schema118": {
       "type": "string",
       "const": ""
     },
-    "__schema115": {
+    "__schema119": {
       "type": "boolean",
       "const": true
     },
-    "__schema116": {
+    "__schema120": {
       "minItems": 1,
       "$ref": "#/$defs/__schema75"
     },
-    "__schema117": {
+    "__schema121": {
       "type": "object",
       "properties": {
         "schemaVersion": {
@@ -5112,10 +5358,10 @@
           "$ref": "#/$defs/__schema2"
         },
         "status": {
-          "$ref": "#/$defs/__schema109"
+          "$ref": "#/$defs/__schema113"
         },
         "exitCode": {
-          "$ref": "#/$defs/__schema110"
+          "$ref": "#/$defs/__schema114"
         },
         "diagnostics": {
           "$ref": "#/$defs/__schema15"
@@ -5146,7 +5392,7 @@
               "$ref": "#/$defs/__schema87"
             },
             "plan": {
-              "$ref": "#/$defs/__schema111"
+              "$ref": "#/$defs/__schema115"
             },
             "outcome": {
               "type": "string",
@@ -5178,7 +5424,7 @@
       ],
       "additionalProperties": false
     },
-    "__schema118": {
+    "__schema122": {
       "type": "object",
       "properties": {
         "schemaVersion": {
@@ -5191,10 +5437,10 @@
           "$ref": "#/$defs/__schema2"
         },
         "status": {
-          "$ref": "#/$defs/__schema109"
+          "$ref": "#/$defs/__schema113"
         },
         "exitCode": {
-          "$ref": "#/$defs/__schema110"
+          "$ref": "#/$defs/__schema114"
         },
         "diagnostics": {
           "$ref": "#/$defs/__schema15"
@@ -5207,7 +5453,7 @@
           "type": "object",
           "properties": {
             "plan": {
-              "$ref": "#/$defs/__schema111"
+              "$ref": "#/$defs/__schema115"
             },
             "diff": {
               "$ref": "#/$defs/__schema4"
@@ -5229,7 +5475,7 @@
       ],
       "additionalProperties": false
     },
-    "__schema119": {
+    "__schema123": {
       "type": "object",
       "properties": {
         "schemaVersion": {
@@ -5242,10 +5488,10 @@
           "$ref": "#/$defs/__schema2"
         },
         "status": {
-          "$ref": "#/$defs/__schema109"
+          "$ref": "#/$defs/__schema113"
         },
         "exitCode": {
-          "$ref": "#/$defs/__schema110"
+          "$ref": "#/$defs/__schema114"
         },
         "diagnostics": {
           "$ref": "#/$defs/__schema15"
@@ -5255,7 +5501,7 @@
           "const": "update"
         },
         "result": {
-          "$ref": "#/$defs/__schema111"
+          "$ref": "#/$defs/__schema115"
         }
       },
       "required": [

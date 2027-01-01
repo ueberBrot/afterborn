@@ -259,6 +259,6 @@ pub fn operation_reply(p: Project, ws: Workspace) -> Reply needs { std.sys.Host 
         else if abortable { "Resolve and stage the listed paths, then run afterborn update --continue. To abandon this untouched conflict run afterborn update --abort." }
         else { "Preserve current edits, then resolve, stage and run afterborn update --continue. Automatic rollback is unavailable." }
     let text = "Pending update ${op.id}\n$advice"
-    for path in paths { text.push("\n  conflict  ${quote(path)}") }
+    for path in paths { text.push("\n  conflict  ${shown(path)}") }
     Reply { text: move text, data: "{\"pending\":true,\"canAbort\":$abortable,\"advice\":${quote(advice)},\"operationId\":${quote(op.id)},\"conflicts\":${std.json.encode(paths)},\"stages\":${std.json.encode(stages)},\"owned\":$owned,\"before\":${quote(op.before)}}" }
 }

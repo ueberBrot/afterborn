@@ -9,9 +9,8 @@ import { phases } from "./history.ts";
   <div>
     <h2>Update just the pipeline.</h2>
     <p>
-      The service and its CI job come from separate repositories. The job needs
-      a longer timeout. You can give it ten minutes and keep the service at{" "}
-      {phases.next.release}.
+      The service and its CI job come from separate repositories. You can take
+      the new CI job and keep the service at {phases.next.release}.
     </p>
     <Command
       text="afterborn plan --source ci"
@@ -24,7 +23,7 @@ import { phases } from "./history.ts";
       Set file ownership
     </a>
   </div>
-  <fieldset class="pins">
+  <fieldset class="pins switch">
     <legend class="visually-hidden">
       Compare the project and the proposed CI update
     </legend>
@@ -125,10 +124,11 @@ import { phases } from "./history.ts";
     border-bottom: 1px solid var(--edge);
     font-weight: 550;
   }
+  .pins {
+    --line: var(--amber);
+  }
   :checked + label {
     color: var(--ink);
-    border-bottom: 2px solid var(--amber);
-    padding-bottom: calc(0.7rem - 1px);
   }
   :focus-visible + label {
     outline: 2px solid var(--amber);
@@ -138,6 +138,7 @@ import { phases } from "./history.ts";
     grid-column: 1/-1;
   }
   .pins p {
+    grid-row: 3;
     border-top: 1px solid var(--edge);
     padding-top: 1.2rem;
     margin: 0;
@@ -176,11 +177,12 @@ import { phases } from "./history.ts";
   .app {
     border-bottom: 1px dashed var(--edge);
   }
-  #current:checked ~ .preview,
-  #current:checked ~ .track .preview,
-  #proposed:checked ~ .now,
-  #proposed:checked ~ .track .now {
-    display: none;
+  .ci :is(.now, .preview) {
+    grid-area: 1/2;
+    justify-self: end;
+  }
+  .ink {
+    transition: color var(--fade) ease;
   }
   #proposed:checked ~ .track .ci code {
     text-decoration: underline var(--rose) 2px;
@@ -237,6 +239,15 @@ import { phases } from "./history.ts";
       grid-template-columns: minmax(0, 1fr);
       gap: 0.4rem;
     }
+    .switch label:last-of-type::after {
+      display: none;
+    }
+    :checked + label {
+      border-color: var(--amber);
+    }
+    .pins p {
+      grid-row: 4;
+    }
     .track {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -246,6 +257,10 @@ import { phases } from "./history.ts";
     .pin {
       grid-template-columns: minmax(0, 1fr);
       padding-block: 0.7rem;
+    }
+    .ci :is(.now, .preview) {
+      grid-area: 2/1;
+      justify-self: start;
     }
   }
   @media (forced-colors: active) {

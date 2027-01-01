@@ -1,0 +1,95 @@
+---
+import { Image } from "astro:assets";
+
+import moth from "../assets/moth.png";
+
+interface Props {
+  eager?: boolean;
+}
+---
+
+<figure
+  class:list={["moth", { opening: Astro.props.eager }]}
+  aria-hidden="true"
+>
+  <Image
+    src={moth}
+    widths={[360, 540, 800, 1060, 1344]}
+    sizes="(width < 50rem) min(88vw, 26rem), min(42vw, 37rem)"
+    format="webp"
+    quality={86}
+    alt=""
+    loading={Astro.props.eager ? "eager" : "lazy"}
+    fetchpriority={Astro.props.eager ? "high" : "auto"}
+    decoding="async"
+  />
+  <svg viewBox="0 0 1536 1024" fill="none">
+    {[333, 1204].map((x) => (
+      <g transform={`translate(${x} 240)`}>
+        <g class="eye">
+          <path
+            d="M0 -57C-5 -30 -20 -15 -20 5A20 20 0 1 0 20 5C20 -15 5 -30 0 -57Z"
+            fill="#ed392a"
+          />
+          <path d="M-12 5q0 9 7 11" stroke="#ffd2b7" stroke-width="3" />
+        </g>
+      </g>
+    ))}
+  </svg>
+</figure>
+
+<style>
+  .moth {
+    position: relative;
+    width: min(100%, 37rem);
+    margin-inline: auto;
+    view-timeline-name: --moth;
+  }
+  .moth img,
+  .moth svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .moth svg {
+    position: absolute;
+    inset: 0;
+  }
+  .eye {
+    opacity: 0;
+  }
+  @media (width < 50rem) {
+    .moth {
+      max-width: 26rem;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .opening .eye {
+      animation: stir 1.6s 0.35s ease-in-out both;
+    }
+    @supports (animation-timeline: view()) {
+      .moth:not(.opening) .eye {
+        animation: stir linear both;
+        animation-timeline: --moth;
+        animation-range: entry 25% cover 52%;
+      }
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .moth {
+        transition: transform 0.26s var(--ease-out);
+      }
+      .moth:hover {
+        transform: translateY(-2%);
+      }
+    }
+  }
+  @keyframes stir {
+    0%,
+    100% {
+      opacity: 0;
+    }
+    48% {
+      opacity: 0.92;
+    }
+  }
+</style>

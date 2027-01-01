@@ -19,6 +19,7 @@ const payload = () => {
     targets.map((t) => [archiveName(t), Buffer.from(t.id)])
   );
 
+  files.set("install.sh", Buffer.from("#!/bin/sh\n"));
   files.set(
     sums,
     Buffer.from(
@@ -316,6 +317,7 @@ describe("GitHub release recovery", () => {
     expect(service.changes).toStrictEqual([
       "draft",
       ...targets.map(archiveName),
+      "install.sh",
       sums,
       "published",
     ]);
@@ -328,6 +330,7 @@ describe("GitHub release recovery", () => {
     expect(service.changes).toStrictEqual([
       "clear",
       ...targets.map(archiveName),
+      "install.sh",
       sums,
       "published",
     ]);

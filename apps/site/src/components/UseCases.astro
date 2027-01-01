@@ -1,178 +1,112 @@
 ---
-import { Image } from "astro:assets";
-
-import moth from "../assets/moth.png";
-import { docs } from "../links.ts";
-import { ci } from "../story.json";
+import { compare, docs, mcp } from "../links.ts";
 import Command from "./Command.astro";
+import Moth from "./Moth.astro";
+
+const agents = [
+  { name: "Claude Code", command: `claude mcp add afterborn -- ${mcp}` },
+  { name: "Codex", command: `codex mcp add afterborn -- ${mcp}` },
+  { name: "Pi", command: `pi mcp add afterborn -- ${mcp}` },
+];
 ---
 
 <section class="wrap starters" id="templates">
   <div class="opener">
     <h2>What are you starting from?</h2>
-    <p>
-      Afterborn can follow a whole repository, a subdirectory, or an existing
-      template. Choose a starting point to see the first command.
-    </p>
+    <p>Pick the one you have to see the first command.</p>
+    <a class="line-link" href={compare}>
+      Compare template tools
+    </a>
   </div>
   <div class="options">
     <details name="starting-point" open>
       <summary>A Git repository</summary>
       <p>
-        Take one directory from a larger repository. Preview the files before
-        creating a project with its own Git history.
+        Use any repository, or one folder of it. It needs no template files.
       </p>
       <Command
-        text={
-          "afterborn init ./upstream orders --subdir examples/service --dry-run"
-        }
-        label="Copy the subdirectory preview"
+        text="afterborn init ./upstream orders --subdir examples/service"
+        label="Copy the command for a repository"
       />
       <a href={docs("sources")}>Pick a branch, tag or version range</a>
     </details>
     <details name="starting-point">
       <summary>A project you already maintain</summary>
-      <p>
-        Identify the starter and the tag you used. Compare your current files
-        with that version before you connect the project.
-      </p>
+      <p>Name the starter and the version that your project came from.</p>
       <Command
-        text={"afterborn adopt ../starter --base v1.0.0 --dry-run"}
-        label="Copy the adoption preview"
+        text="afterborn adopt ../starter --base v1.0.0"
+        label="Copy the command for an existing project"
       />
-      <a href={docs("adopt")}>Find a reliable starting point</a>
+      <a href={docs("adopt")}>Connect an existing project</a>
     </details>
     <details name="starting-point">
       <summary>Your own template</summary>
       <p>
-        Ask for a service name, use it in a filename and let the team choose
-        whether to include metrics. Check the template's examples locally.
+        Ask questions, fill in names and leave out optional files. Then test
+        every combination.
       </p>
       <Command
         text="afterborn template test ./starter"
         label="Copy the template test"
       />
-      <a href={docs("templates")}>Write a template or a recipe</a>
+      <a href={docs("templates")}>Write a template</a>
     </details>
     <details name="starting-point">
       <summary>Copier, Cookiecutter or Cruft</summary>
       <p>
-        Inspect a template for unsupported syntax. Afterborn reads a subset of
-        these formats in Blood. You can also bring an existing project with
-        saved answers.
+        See what works as it is. You can keep your saved answers from Copier or
+        Cruft.
       </p>
       <Command
-        text="afterborn template inspect ./starter --agent"
+        text="afterborn template inspect ./starter"
         label="Copy the inspection command"
       />
-      <a href={docs("compatibility")}>Check what carries over</a>
+      <a href={docs("compatibility")}>Move to Afterborn</a>
     </details>
   </div>
 </section>
 <div class="tinted">
   <section class="wrap story" id="agents">
     <div>
-      <h2>What can an agent change?</h2>
+      <h2>Let your agent check for updates.</h2>
       <p>
-        Start with a preview. Give a coding agent the CLI or connect it to the
-        local MCP server. The server opens with read access. You decide which
-        plan it can apply.
+        Run one of these commands in your project. Your agent can then find an
+        update, explain it and show the conflicts.
       </p>
-      <p>
-        A saved plan records the revisions you reviewed. If the checkout
-        changes, ask for a new preview.
-      </p>
+      <p>It cannot change your project unless you allow it.</p>
       <a class="line-link" href={docs("agents")}>
-        Review with an agent
+        Set up Cursor, VS Code and others
       </a>
     </div>
     <div class="machine">
-      <Command
-        text={"afterborn plan --source ci --agent --save ../review.json"}
-        label="Copy the agent preview"
-      />
-      <figure>
-        <figcaption>From the JSON reply</figcaption>
-        <dl>
-          <div>
-            <dt>result.selectedSources</dt>
-            <dd>{JSON.stringify(ci.selectedSources)}</dd>
-          </div>
-          <div>
-            <dt>result.actions[].path</dt>
-            <dd>
-              {ci.paths.map((item) => (
-                <span>{item}</span>
-              ))}
-            </dd>
-          </div>
-          <div>
-            <dt>result.conflicts</dt>
-            <dd>{JSON.stringify(ci.conflicts)}</dd>
-          </div>
-        </dl>
-      </figure>
-      <nav aria-label="Automation">
-        <a href={docs("mcp")}>MCP setup</a>
-        <a href={docs("formats")}>JSON replies</a>
-        <a href={docs("ci")}>CI checks</a>
-      </nav>
+      {agents.map(({ name, command }) => (
+        <div>
+          <h3>{name}</h3>
+          <Command text={command} label={`Copy the ${name} command`} />
+        </div>
+      ))}
     </div>
   </section>
 </div>
 <section class="wrap story private" id="private">
   <div>
-    <h2>Keep using your Git server.</h2>
+    <h2>Use your private Git server.</h2>
     <p>
-      Use a private SSH or HTTPS clone URL. Git reads your SSH config or asks
-      your credential helper for access. Leave tokens out of the URL.
+      Use the SSH or HTTPS address you already clone from. Git signs in with
+      your own keys.
     </p>
     <Command
-      text={"afterborn init git@work:team/base.git orders --dry-run"}
+      text="afterborn init git@github.com:team/base.git orders"
       label="Copy the private Git example"
     />
-    <p>
-      Here, <code>work</code> is an SSH alias. You can also{" "}
-      <a href={docs("discovery")}>search a host</a> if you need the clone URL.
-    </p>
     <a class="line-link" href={docs("sources") + "#private-repositories"}>
-      Check your access
+      Use a private repository
     </a>
-    <a class="line-link" href={docs("trust")}>
-      Know what can run
+    <a class="line-link" href={docs("discovery")}>
+      Search a host
     </a>
   </div>
-  <div class="specimen" aria-hidden="true">
-    <svg viewBox="0 0 500 400" fill="none" stroke="currentColor">
-      <ellipse cx="250" cy="195" rx="202" ry="160" stroke-opacity=".35" />
-      <ellipse
-        cx="250"
-        cy="195"
-        rx="195"
-        ry="153"
-        stroke-opacity=".48"
-        stroke-dasharray="1 5"
-      />
-      <path d="M250 9v66m0 232v75M220 355h60M235 35h30" />
-      <circle cx="250" cy="35" r="10" fill="var(--night)" />
-      <path
-        d="M250 27q1 7 6 8-5 1-6 8-1-7-6-8 5-1 6-8Z"
-        fill="currentColor"
-        stroke="none"
-      />
-      <circle cx="250" cy="355" r="6" fill="var(--night)" />
-    </svg>
-    <Image
-      src={moth}
-      widths={[360, 540, 800, 1060]}
-      sizes="auto, (width < 50rem) min(80vw, 22.9rem), min(36vw, 32.5rem)"
-      format="webp"
-      quality={82}
-      alt=""
-      loading="lazy"
-      decoding="async"
-    />
-  </div>
+  <Moth />
 </section>
 
 <style>
@@ -223,6 +157,10 @@ import Command from "./Command.astro";
     border-bottom: 1.5px solid currentColor;
     transform: translateY(-0.28rem) rotate(45deg);
     margin-right: 0.4rem;
+    transition: transform var(--move) var(--ease-out);
+  }
+  summary {
+    transition: color var(--fade) ease;
   }
   [open] summary {
     color: var(--amber);
@@ -245,50 +183,19 @@ import Command from "./Command.astro";
   }
   .machine {
     min-width: 0;
+    display: grid;
+    gap: 1.5rem;
+  }
+  .machine h3 {
+    font: 600 1.1rem/1.4 var(--body);
+    letter-spacing: 0;
+    margin-bottom: 0.5rem;
   }
   .machine :global(.command) {
     background: var(--night);
   }
-  .machine figure {
-    margin-top: 1.6rem;
-  }
-  .machine figcaption {
-    font-size: 1rem;
-    color: var(--muted);
-    padding-bottom: 0.5rem;
-  }
-  .machine dl {
-    font: 420 var(--code-size)/1.7 var(--mono);
-    overflow-wrap: anywhere;
-  }
-  .machine dl div {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    gap: 0.4rem 1.8rem;
-    padding: 0.72rem 0;
-    border-top: 1px solid var(--edge);
-  }
-  dd {
-    color: var(--sage);
-  }
-  dd span {
-    display: block;
-  }
-  .machine nav {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 1.6rem;
-    margin-top: 1.2rem;
-  }
-  .machine a {
-    padding-block: 0.46rem;
-  }
   .private :global(.command) {
     margin: 1.55rem 0;
-  }
-  .private :global(.command) + p {
-    font-size: 1.1rem;
   }
   .private .line-link {
     margin: 1.2rem 1.3rem 0 0;
@@ -299,24 +206,6 @@ import Command from "./Command.astro";
   }
   .private {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-  .specimen {
-    display: grid;
-    align-items: center;
-    justify-items: center;
-    position: relative;
-  }
-  .specimen svg,
-  .specimen img {
-    grid-area: 1/1;
-    width: 100%;
-    height: auto;
-    color: var(--amber);
-  }
-  .specimen img {
-    position: relative;
-    width: 88%;
-    translate: 0 3%;
   }
   @media (width < 50rem) {
     .private,
@@ -331,16 +220,6 @@ import Command from "./Command.astro";
     }
     .opener {
       padding-top: 0;
-    }
-    .specimen {
-      max-width: 26rem;
-      width: 100%;
-      margin-inline: auto;
-    }
-  }
-  @media (width < 31rem) {
-    .machine dd {
-      width: 100%;
     }
   }
 </style>

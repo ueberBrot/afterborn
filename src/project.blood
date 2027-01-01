@@ -33,25 +33,46 @@ pub const CURRENT_DESTINATION: str = "Afterborn cannot initialize the current di
 
 pub fn project_path(q: Request) -> str needs { std.sys.Host } fails { Fault, std.sys.IoError } {
     let path = q.word(1)
-    if path.is_empty() {
-        let source = q.word(0)
-        path = std.path.file_name(source) catch { _ => fail usage("Supply a destination directory.") }
-        if path.ends_with(".git") { path = path[0..path.len()-4].clone() }
-        if source.starts_with("@") { path = alias_name(source)? }
-    }
+    let source = q.word(0)
+    let derived = path.is_empty()
+    if derived { path = project_name(source)? }
     if path == "." || path == "./" { fail problem(5, "UNSAFE_PATH", CURRENT_DESTINATION) }
     let full = absolute(path)?
     let parent = std.path.parent(full) catch { _ => fail unsafe_path() }
     let leaf = std.path.file_name(full) catch { _ => fail unsafe_path() }
     relative_path(leaf)?
-    let base = std.sys.Fs.resolve(parent) catch { _ => fail usage("The destination parent must already exist.") }
-    "$base/$leaf"
+    let base = std.sys.Fs.resolve(parent) catch { _ => fail usage("The folder ${shown(std.path.normalize(parent))} does not exist. Create it first, or choose another destination.") }
+    let location = optional_stat(base)?
+    if location.is_none() { fail usage("The folder ${shown(std.path.normalize(parent))} does not exist. Create it first, or choose another destination.") }
+    let dest = "$base/$leaf"
+    if derived && !source.starts_with("@") && transport(expand(source)?)?.is_empty() {
+        let input = std.sys.Fs.resolve(expand(source)?) ?? ""
+        if dest == input || !input.is_empty() && dest.starts_with("$input/") {
+            fail usage("Name the new project. For example, run afterborn init ${shown(source)} ./my-app from the folder that will hold it.")
+        }
+    }
+    dest
+}
+
+priv fn project_name(source: str) -> str fails { Fault } {
+    if source.starts_with("@") { return alias_name(source)? }
+    let name = std.path.file_name(source) catch { _ => fail usage("Name the new project, for example ./my-app.") }
+    if name.contains(":") { name = std.text.splitn(name, ":", 2)[1].clone() }
+    if name.ends_with(".git") && name.len() > 4 { name = name[0..name.len()-4].clone() }
+    name
+}
+
+test "a project takes its default name from the end of the source" {
+    for source in ["./starter", "/work/starter/", "gh:team/starter", "https://git.example/team/starter.git", "git@host:team/starter.git", "alias:starter", "host:starter.git"] {
+        assert project_name(source)? == "starter"
+    }
+    assert project_name("@service")? == "service"
 }
 
 priv fn empty_destination(path: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
     let .Some(info) = optional_stat(path)? else { return "" }
     if info.kind != .Dir || !std.sys.Fs.list(path)?.is_empty() {
-        fail problem(5, "DESTINATION_EXISTS", "Use a new or empty destination directory.")
+        fail problem(5, "DESTINATION_EXISTS", "${shown(path)} already exists and is not empty.")
     }
     "${identity(info)}:${info.changed.ns}"
 }
@@ -108,20 +129,23 @@ pub fn install(q: Request) -> Reply needs { std.sys.Host, Publish } fails { Faul
     let config = with_owners(q, "format = 1\n${pin.source.toml_block()}")?
     let lock = assemble(stage, config, [pin.clone()], inventory, [])?
     let omit = init_policy(lock, review_decisions(q)?)?
-    let text = "Create ${quote(dest)} from ${quote(pin.label)} (${pin.revision})"
+    let text = "Create ${shown(dest)} from ${version_name(pin)}"
     for entry in lock.files {
         let verb = if omit.contains(entry.path) { "omit" } else { "add" }
-        text.push("\n  $verb ${quote(entry.path)} (${entry.mode}, ${entry.strategy})")
+        text.push("\n  $verb ${shown(entry.path)} (${entry.mode}, ${entry.strategy})")
     }
     let controls: Vec<str> = ["afterborn.toml", "afterborn.lock"]
     if !source.recipe.is_empty() { controls.push(source.recipe.clone()) }
-    for name in controls { text.push("\n  metadata ${quote(name)}") }
+    for name in controls { text.push("\n  metadata ${shown(name)}") }
     let dry = q.has("--dry-run")
     let tasks = review_tasks(dest, lock.sources)
     for row in tasks { text.push("\n  ${row.describe()}") }
     if !dry && needs_preparation(tasks) { fail blocked_task() }
     if !dry && has_prepared(tasks) && !q.has("--review") { fail task_review_needed() }
     let warnings = rule_warnings(lock.sources)
+    if has_uncommitted(dir, source)? {
+        warnings.push(Warning { code: "UNCOMMITTED_SOURCE", message: "The template has changes that are not committed. Afterborn uses its last commit." })
+    }
     if !dry {
         let summary = text.clone()
         for note in warnings { summary.push("\n  warning  ${note.message}") }
@@ -188,7 +212,7 @@ pub fn install(q: Request) -> Reply needs { std.sys.Host, Publish } fails { Faul
         if empty_destination(dest)? != original { fail destination_changed() }
         publish_empty(stage, dest, original, mut staged)?
     }
-    Reply { warnings: move warnings, text: "Created ${quote(dest)} at $head", data: "{\"changed\":true,\"after\":${quote(head)},\"sources\":${std.json.encode(lock.sources)}}" }
+    Reply { warnings: move warnings, text: "Created ${shown(dest)} at ${short_id(head)}", data: "{\"changed\":true,\"after\":${quote(head)},\"sources\":${std.json.encode(lock.sources)}}" }
 }
 
 pub fn describe(p: Project, q: Request) -> Reply needs { std.sys.Host } fails { Fault, std.sys.IoError } {

@@ -58,15 +58,13 @@ pub fn Plan.summary(plan: Plan, effects: Map<str, str>) -> str {
     let s = if needs_preparation(plan.tasks) { "Preparation required before the final file preview" }
         else if plan.changed { "Proposed update" } else { "Already up to date" }
     for row in plan.tasks { s.push("\n  ${row.describe()}") }
-    for pin in plan.sources {
-        s.push("\n  ${pin.source.id}  ${quote(pin.label)}  ${pin.revision}")
-    }
+    for pin in plan.sources { s.push("\n  ${pin.source.id}  ${version_name(pin)}${plan.previous_version(pin)}") }
     if has_prepared(plan.tasks) { s.push("\n  review  ${plan.plan_id}") }
-    for row in plan.drift { s.push("\n  preserve  ${quote(row.path)} (${row.local})") }
-    for choice in plan.decisions { s.push("\n  reviewed choice  ${quote(choice.path)} (${choice.choice})") }
+    for row in plan.drift { s.push("\n  preserve  ${shown(row.path)} (${row.local})") }
+    for choice in plan.decisions { s.push("\n  reviewed choice  ${shown(choice.path)} (${choice.choice})") }
     for revision in plan.revisions {
         for step in revision.migrations {
-            s.push("\n  migrate  ${revision.id}  ${step.at}  ${step.id}  ${step.kind}  ${quote(step.from)} → ${quote(step.to)}")
+            s.push("\n  migrate  ${revision.id}  ${step.at}  ${step.id}  ${step.kind}  ${shown(step.from)} → ${shown(step.to)}")
         }
         if revision.review { s.push("\n  review  ${revision.id}  ${revision.kind} — save and inspect the plan before applying") }
     }
@@ -81,10 +79,16 @@ pub fn Plan.summary(plan: Plan, effects: Map<str, str>) -> str {
                 detail = "${action.kind} in inventory, $effect file"
             }
         }
-        s.push("\n  ${action.outcome}  ${quote(action.path)}  ($detail)")
+        s.push("\n  ${action.outcome}  ${shown(action.path)}  ($detail)")
     }
-    if !plan.conflicts.is_empty() { s.push("\nConflicts predicted. To resolve them in Git run update --allow-conflicts.") }
     s
+}
+
+priv fn Plan.previous_version(plan: Plan, pin: Pin) -> str {
+    for change in plan.revisions {
+        if change.id == pin.source.id && change.from != change.to { return " (was ${short_id(change.from)})" }
+    }
+    ""
 }
 
 pub fn Plan.requires_output_review(plan: Plan) -> bool {
@@ -103,7 +107,9 @@ pub fn Preview.reply(preview: Preview, guide: str = "") -> Reply {
     let conflict = !plan.conflicts.is_empty()
     let approval = needs_preparation(plan.tasks) || plan.requires_output_review()
     let topic = if !guide.is_empty() && approval { "tasks" } else { guide.clone() }
-    Reply { preview_guide: move topic, text: plan.summary(preview.effects), data: std.json.encode(plan), status: if conflict { 4 } else { 0 },
+    let text = plan.summary(preview.effects)
+    if conflict { text.push("\nThis update has conflicts. To resolve them in Git, run afterborn update --allow-conflicts.") }
+    Reply { preview_guide: move topic, text: move text, data: std.json.encode(plan), status: if conflict { 4 } else { 0 },
         state: if conflict { "would_conflict" } else { "ok" } }
 }
 
@@ -155,10 +161,21 @@ pub fn save_plan(q: Request, p: Project, ws: Workspace, plan: Plan)
     let text = "${std.json.encode_pretty(plan)}\n"
     check_control_size(text.len())?
     if optional_stat(file)?.is_some() {
-        if read_text(file)? != text { fail problem(5, "PLAN_EXISTS", "Choose a new plan file. The existing file contains different data.") }
+        let existing = read_text(file)?
+        if existing != text {
+            let old = std.json.decode<Plan>(existing) catch { _ => fail plan_exists(file) }
+            if old.project != plan.project { fail plan_exists(file) }
+            let next = "$file.${random_id()?}"
+            write_new(next, text, 384)?
+            std.sys.Fs.rename(next, file)?
+        }
     } else { write_new(file, text, 384)? }
     let receipts = receipt_dir(p)?
     std.sys.Fs.write_atomic("$receipts/${plan.plan_id}", text)?
+}
+
+priv fn plan_exists(file: str) -> Fault {
+    problem(5, "PLAN_EXISTS", "${shown(file)} already exists and is not a plan of this project. Choose another file name.")
 }
 
 priv fn receipt_dir(p: Project) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {

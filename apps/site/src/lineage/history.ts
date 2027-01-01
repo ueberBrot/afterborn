@@ -1,16 +1,18 @@
 import story from "../story.json";
 
+const afterRename = { release: "v3.2.0", label: "Preview next update" };
+
 export const phases = {
   local: {
     release: "v3.0.0",
-    message: "Try a service name, then preview the v3.1.0 template.",
+    message: "Choose a service name, then preview v3.1.0.",
     label: "Preview update",
   },
   clean: {
     release: "v3.1.0",
     message:
-      "The file’s version changes from 1 to 2. Your name stays. See what happens when the template changes the name too.",
-    label: "Edit the same line",
+      "The version went from 1 to 2. Your name stayed. In v3.2.0 the template changes the name.",
+    label: "Try v3.2.0",
   },
   conflict: {
     release: "v3.1.0",
@@ -20,20 +22,21 @@ export const phases = {
   },
   aborted: {
     release: "v3.1.0",
-    message: "Restored the project to v3.1.0. You can try the conflict again.",
+    message: "Your project is back at v3.1.0. You can try the conflict again.",
     label: "Retry conflict",
   },
   resolved: {
-    release: "v3.2.0",
+    ...afterRename,
     message:
       "Your project now uses the name you chose. See whether v3.3.0 keeps it.",
-    label: "Preview next update",
   },
   agreed: {
-    release: "v3.2.0",
-    message:
-      "Git can use the template name directly. Only one side changed it, or both sides agree.",
-    label: "Preview next update",
+    ...afterRename,
+    message: "You and the template chose the same name. There's no conflict.",
+  },
+  incoming: {
+    ...afterRename,
+    message: "Only the template changed the name. Git can apply it directly.",
   },
   next: {
     release: "v3.3.0",
@@ -70,7 +73,11 @@ export const advance: (state: Demo, draft?: string) => Demo = (
     case "aborted": {
       const { base, template } = story.stages;
 
-      if (state.name === base.name || state.name === template.name) {
+      if (state.name === base.name) {
+        return { step: "incoming", ...template };
+      }
+
+      if (state.name === template.name) {
         return { step: "agreed", ...template };
       }
 
@@ -84,6 +91,7 @@ export const advance: (state: Demo, draft?: string) => Demo = (
     }
 
     case "resolved":
+    case "incoming":
     case "agreed": {
       return { step: "next", name: state.name, version: story.next.version };
     }

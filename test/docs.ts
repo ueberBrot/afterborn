@@ -45,29 +45,26 @@ const reference = (world: World) => {
   assert.equal(reply.status, "ok");
   const { commands, globalOptions } = reply.result;
 
-  const sections = commands.map(
-    ({ name, summary, usage, guide, examples, options }) =>
-      [
-        `## ${name}`,
-        `${summary}. See \`afterborn guide ${guide}\`.`,
-        `\`\`\`text\nafterborn ${usage}\n\`\`\``,
-        optionsTable(options),
-        `\`\`\`sh\n${examples.join("\n")}\n\`\`\``,
-      ]
-        .filter(Boolean)
-        .join("\n\n")
+  const sections = commands.map(({ name, summary, usage, examples, options }) =>
+    [
+      `## ${name}`,
+      `${summary}.`,
+      `\`\`\`text\nafterborn ${usage}\n\`\`\``,
+      optionsTable(options),
+      `\`\`\`sh\n${examples.join("\n")}\n\`\`\``,
+    ]
+      .filter(Boolean)
+      .join("\n\n")
   );
 
   return `${[
     `---
 title: Command reference
-description: Look up Afterborn commands, options and examples for the terminal and coding agents.
+description: Look up every Afterborn command and option.
 tableOfContents:
   maxHeadingLevel: 2
 ---
-Use \`afterborn help COMMAND\` in a terminal. To list every flag and example as JSON, run \`afterborn --help-all --agent\`. The [exit codes](./diagnostics.md) tell you when a plan needs attention.
-
-The examples show separate ways to use each command. Run only the command that fits the state of your project.`,
+Run \`afterborn help COMMAND\` to see the same text in your terminal.`,
     "## Global options",
     optionsTable(globalOptions),
     ...sections,
@@ -227,7 +224,49 @@ const history = (world: World) => {
 
   const settings = readFileSync(file, "utf-8").split("\n").slice(1, 4);
 
-  return { base, local, clean, stages, aborted, resolved, next, settings, ci };
+  release("v3.4.0", "custom-example-service", 4);
+  const previous = inspect();
+  run(0, "plan", "--save", "../compare.json");
+
+  const changes = (...flags: string[]) => {
+    const { stdout, status } = run(
+      0,
+      "diff",
+      ...flags,
+      "--plan",
+      "../compare.json"
+    );
+
+    const reply = parseReply(stdout, status, "diff");
+    assert.equal(reply.command, "diff");
+    assert.equal(reply.status, "ok");
+
+    return reply.result.diff
+      .split("\n")
+      .filter((line) => /^[+-](?:name|version)=/u.test(line));
+  };
+
+  const diffs = { project: changes(), template: changes("--upstream") };
+  assert.deepEqual(diffs.project, ["-version=3", "+version=4"]);
+  assert.deepEqual(diffs.template, [
+    "-name=orders-api",
+    "+name=custom-orders",
+    ...diffs.project,
+  ]);
+  assert.deepEqual(inspect(), previous);
+
+  return {
+    base,
+    local,
+    clean,
+    stages,
+    aborted,
+    resolved,
+    next,
+    settings,
+    ci,
+    diffs,
+  };
 };
 
 const site = path.resolve("apps/site/src");

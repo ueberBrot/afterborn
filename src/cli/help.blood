@@ -32,11 +32,15 @@ priv fn option_help(flag: str) -> str {
         "--agent" => "Use the same JSON protocol for a coding agent",
         "--quiet" => "Suppress human output on success",
         "--non-interactive" => "Never ask for input",
+        "--check" => "Compare the native CLI with the latest stable release without installing it",
+        "--from" => "Read the native archive and SHA256SUMS.txt from a trusted local directory",
+        "--version" => "Select an exact native release, including an earlier version",
         "--color" => "Choose when to style human output",
         "--no-color" => "Disable terminal styling",
         "--abort" => "Cancel an untouched pending update",
         "--adopt-existing" => "Accept an existing project path for this layer",
         "--all" => "Select all sources",
+        "--allow-apply" => "Let the agent commit a plan that it made in this session",
         "--allow-conflicts" => "Allow Git to leave conflicts for manual resolution",
         "--allow-remote" => "Permit network reads of accepted sources in this session",
         "--allow-source" => "Permit this exact local source directory",
@@ -128,8 +132,8 @@ pub fn command_catalog() -> Vec<CommandHelp> {
             effect: "write", guide: "update", examples: ["afterborn update --dry-run", "afterborn update --plan ../review.json", "afterborn update --continue", "afterborn update --abort"] },
         CommandHelp { group: "Updates", usage: "check", summary: "Verify the accepted project baseline",
             effect: "read", guide: "sources", examples: ["afterborn check --frozen"] },
-        CommandHelp { group: "Updates", usage: "propose", summary: "Prepare a local review branch for CI",
-            effect: "write", guide: "proposals", examples: ["afterborn propose --dry-run --save ../review.json", "afterborn propose --plan ../review.json --yes"] },
+        CommandHelp { group: "Updates", usage: "propose", summary: "Put an update on a local branch for review",
+            effect: "write", guide: "proposals", examples: ["afterborn propose --yes", "afterborn propose --dry-run --save ../review.json", "afterborn propose --plan ../review.json --yes"] },
         CommandHelp { group: "Updates", usage: "export PATH --plan FILE --output FILE", summary: "Save one upstream file outside the project",
             effect: "write", guide: "ownership", examples: ["afterborn export README.md --plan ../review.json --output ../incoming.md"] },
         CommandHelp { group: "Sources", usage: "search QUERY", summary: "Find repositories or catalog entries",
@@ -143,11 +147,15 @@ pub fn command_catalog() -> Vec<CommandHelp> {
         CommandHelp { group: "Sources", usage: "task <prepare|restore|run|status|acknowledge>", summary: "Review or run an approved template task",
             effect: "write", guide: "tasks", examples: ["afterborn task status", "afterborn task restore --dry-run"] },
         CommandHelp { group: "Tools", usage: "mcp [--root DIR]", summary: "Start the workspace MCP server over stdio",
-            effect: "serve", guide: "mcp", examples: ["afterborn mcp --root ./orders --allow-source ./starter"] },
+            effect: "serve", guide: "mcp", examples: ["afterborn mcp --root ./orders --allow-source ./starter", "afterborn mcp --allow-remote --allow-apply"] },
         CommandHelp { group: "Tools", usage: "guide [TOPIC]", summary: "Read or search the offline manual",
             effect: "read", guide: "overview", examples: ["afterborn guide list", "afterborn guide search private", "afterborn guide agents --agent"] },
         CommandHelp { group: "Tools", usage: "doctor", summary: "Check Git and system capabilities",
             effect: "read", guide: "sources", examples: ["afterborn doctor --agent"] },
+        CommandHelp { group: "Tools", usage: "upgrade", summary: "Upgrade the Afterborn CLI using its original installer",
+            effect: "write", guide: "install", examples: ["afterborn upgrade --dry-run", "afterborn upgrade", "afterborn upgrade --from ./downloads --yes"] },
+        CommandHelp { group: "Tools", usage: "uninstall", summary: "Remove the CLI and keep projects and caches",
+            effect: "write", guide: "install", examples: ["afterborn uninstall --dry-run", "afterborn uninstall"] },
         CommandHelp { group: "Tools", usage: "version", summary: "Print the installed version",
             effect: "read", guide: "json", examples: ["afterborn version --json"] },
         CommandHelp { group: "Tools", usage: "help [COMMAND]", summary: "See examples and option descriptions",
@@ -193,10 +201,32 @@ priv fn option_list(flags: Vec<OptionHelp>) -> str {
     text
 }
 
+priv fn common_options(name: str) -> str {
+    match name {
+        "init" => "--dry-run --yes --ref --version-range --data --defaults",
+        "add" => "--as --dry-run --yes --ref --dest --data",
+        "adopt" => "--base --metadata --snapshot --dry-run --yes --data",
+        "task" => "--plan --approve --source --output --dry-run",
+        "update" => "--dry-run --yes --plan --allow-conflicts --continue --abort",
+        "plan" => "--save --source --keep-local --take-upstream",
+        "mcp" => "--root --allow-source --allow-remote --allow-apply",
+        _ => "",
+    }
+}
+
+priv fn grouped_options(command: CommandHelp) -> str {
+    let names = common_options(command.name).split(" ")
+    let common: Vec<OptionHelp> = []
+    let other: Vec<OptionHelp> = []
+    for opt in command.options { if names.contains(opt.flag) { common.push(opt.clone()) } else { other.push(opt.clone()) } }
+    if common.is_empty() { return "\n\nOptions${option_list(other)}" }
+    "\n\nCommon options${option_list(common)}\n\nOther options${option_list(other)}"
+}
+
 priv fn command_details(command: CommandHelp) -> str {
     let text = "  afterborn ${command.usage}\n${command.summary}\n\nExamples"
     for example in command.examples { text.push("\n  $example") }
-    if !command.options.is_empty() { text.push("\n\nOptions${option_list(command.options)}") }
+    if !command.options.is_empty() { text.push(grouped_options(command)) }
     text.push("\n\nGuide    afterborn guide ${command.guide}")
     text
 }
@@ -236,6 +266,9 @@ test "every command example parses, options are explained and guides resolve" {
         assert names.insert(command.name.clone())
         assert pages.contains(command.guide)
         assert !command.examples.is_empty()
+        for flag in common_options(command.name).split(" ") {
+            assert flag.is_empty() || options(command.name).split(" ").contains(flag)
+        }
         for option in command.options { assert !option.summary.is_empty() }
         for example in command.examples {
             assert example.starts_with("afterborn ")
